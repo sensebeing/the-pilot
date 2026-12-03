@@ -5032,6 +5032,358 @@ class EngineTest(unittest.TestCase):
         log = (self.state / "pilot.log").read_text(encoding="utf-8")
         self.assertIn("stop_stale_turn", log)
 
+    def test_stop_catches_up_newer_turn_and_clears_stale_turn_state(self) -> None:
+        """A Stop for a strictly newer user turn catches up instead of stalling.
+
+        Failure means a missed PreInvocation update (such as after agy-switch or
+        mid-turn queued input) misclassifies a newer turn as stale or frozen,
+        swallowing OSC 7501 done or discarding cross-turn loop state.
+        resident-fact: status: incoming_index > current_index 触发
+        stop_turn_caught_up，清理旧回合投递与候选，保留 loop，并输出权威
+        OSC 7501 帧。
+        """
+        for prior_status in ("accepted", "pending"):
+            with self.subTest(prior_status=prior_status):
+                cid = f"c-catchup-{prior_status}"
+                target = self.root / f"osc-catchup-{prior_status}.log"
+                env = {"THE_PILOT_OSC_TARGET": str(target)}
+                old_steps = [
+                    {"type": "USER_INPUT", "content": "turn0"},
+                    {"type": "PLANNER_RESPONSE", "content": "turn0 reply"},
+                ]
+                old_user_turn = runtime.turn_user_identity(old_steps)
+                active_loop = {"wave": 1, "max_waves": 3, "goal": "收敛修复"}
+                write_json(
+                    state_path(self.state, cid),
+                    {
+                        "conversation_id": cid,
+                        "current_user_turn_id": old_user_turn,
+                        "last_settled_turn_id": runtime.turn_identity(old_steps),
+                        "delivery_status": prior_status,
+                        "delivery_request_id": "req-old-1",
+                        "delivery_deadline_at": time.time() + 60.0,
+                        "unconfirmed_request_id": "req-old-1",
+                        "candidates": [{"index": 1, "scene": "plan-and-orchestrate", "prompt": "旧候选"}],
+                        "candidate_turn_id": runtime.turn_identity(old_steps),
+                        "auto_submitted_text": "旧自动提交",
+                        "loop": dict(active_loop),
+                    },
+                )
+                newer_steps = [
+                    *old_steps,
+                    {"type": "USER_INPUT", "content": "turn2 after switch"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": '已完成。\n<!-- pilot: {"scene": "NONE"} -->',
+                    },
+                ]
+                newer_transcript = write_transcript(
+                    self.root, f"{cid}-turn2.jsonl", newer_steps
+                )
+                result = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "Stop",
+                    stdin=payload(
+                        cid,
+                        transcriptPath=str(newer_transcript),
+                        terminationReason="NO_TOOL_CALL",
+                        fullyIdle=True,
+                        workspacePaths=[str(self.workspace)],
+                    ),
+                    extra_env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"decision": "allow"})
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE
+                )
+                saved = read_state(self.state, cid)
+                expected_turn2 = runtime.turn_user_identity(newer_steps)
+                self.assertEqual(saved["current_user_turn_id"], expected_turn2)
+                self.assertEqual(saved["delivery_status"], "none")
+                self.assertEqual(saved["delivery_request_id"], "")
+                self.assertEqual(saved["candidates"], [])
+                self.assertEqual(saved["candidate_turn_id"], "")
+                self.assertEqual(saved["auto_submitted_text"], "")
+                self.assertEqual(saved["loop"], active_loop)
+
+                # A subsequent caught-up turn with a suggestion still settles normally.
+                turn4_steps = [
+                    *newer_steps,
+                    {"type": "USER_INPUT", "content": "turn4 queued"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": suggestion("确认下一步", alt="先看边界", gate="pause"),
+                    },
+                ]
+                turn4_transcript = write_transcript(
+                    self.root, f"{cid}-turn4.jsonl", turn4_steps
+                )
+                before_sends = len(send_calls(self.root))
+                result4 = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "Stop",
+                    stdin=payload(
+                        cid,
+                        transcriptPath=str(turn4_transcript),
+                        terminationReason="NO_TOOL_CALL",
+                        fullyIdle=True,
+                        workspacePaths=[str(self.workspace)],
+                    ),
+                    extra_env=env,
+                )
+                self.assertEqual(result4.returncode, 0, result4.stderr)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"),
+                    runtime.OSC_7501_DONE + runtime.OSC_7501_WAITING_QUESTION,
+                )
+                self.assertEqual(len(send_calls(self.root)), before_sends + 1)
+                saved4 = read_state(self.state, cid)
+                self.assertEqual(
+                    saved4["current_user_turn_id"],
+                    runtime.turn_user_identity(turn4_steps),
+                )
+                self.assertEqual(saved4["candidates"][0]["prompt"], "确认下一步")
+                self.assertEqual(saved4["loop"], active_loop)
+
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                cid_events = [item for item in events if item.get("cid") == cid]
+                caught_up = [item for item in cid_events if item.get("event") == "stop_turn_caught_up"]
+                self.assertEqual(len(caught_up), 2)
+                self.assertEqual(caught_up[0]["previous"], old_user_turn)
+                self.assertEqual(caught_up[0]["incoming"], expected_turn2)
+                self.assertFalse(
+                    any(item.get("event") in {"stop_stale_turn", "stop_delivery_frozen"} for item in cid_events)
+                )
+
+    def test_stop_adopts_valid_turn_when_current_user_turn_id_is_missing(self) -> None:
+        """A Stop adopts a valid turn identity when PreInvocation recorded 'missing'.
+
+        Failure means a turn whose PreInvocation ran before USER_INPUT flushed to
+        transcript.jsonl is misclassified as stale on Stop and stuck in working.
+        resident-fact: status: current_user_turn_id=='missing' 在 Stop 收到合法
+        incoming 时收编并输出 OSC 7501 done。
+        """
+        cid = "c-missing-turn"
+        target = self.root / "osc-missing-turn.log"
+        env = {"THE_PILOT_OSC_TARGET": str(target)}
+        write_json(
+            state_path(self.state, cid),
+            {
+                "conversation_id": cid,
+                "current_user_turn_id": "missing",
+                "delivery_status": "unknown",
+                "candidates": [{"index": 1, "scene": "plan-and-orchestrate", "prompt": "旧候选"}],
+                "auto_submitted_text": "旧文本",
+            },
+        )
+        steps = [
+            {"type": "USER_INPUT", "content": "首轮输入"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": '完成。\n<!-- pilot: {"scene": "NONE"} -->',
+            },
+        ]
+        transcript = write_transcript(self.root, f"{cid}.jsonl", steps)
+        result = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "Stop",
+            stdin=payload(
+                cid,
+                transcriptPath=str(transcript),
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+                workspacePaths=[str(self.workspace)],
+            ),
+            extra_env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE)
+        saved = read_state(self.state, cid)
+        expected_turn = runtime.turn_user_identity(steps)
+        self.assertEqual(saved["current_user_turn_id"], expected_turn)
+        self.assertEqual(saved["delivery_status"], "none")
+        self.assertEqual(saved["candidates"], [])
+        self.assertEqual(saved["auto_submitted_text"], "")
+        events = [
+            json.loads(line)
+            for line in (self.state / "pilot.log").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        cid_events = [item for item in events if item.get("cid") == cid]
+        self.assertTrue(
+            any(
+                item.get("event") == "stop_turn_caught_up"
+                and item.get("previous") == "missing"
+                and item.get("incoming") == expected_turn
+                for item in cid_events
+            )
+        )
+        self.assertFalse(any(item.get("event") == "stop_stale_turn" for item in cid_events))
+
+    def test_stop_stale_turn_rejects_older_same_index_mismatch_and_malformed_ids(self) -> None:
+        """Older turns, same-index digest mismatches, and malformed IDs fail closed.
+
+        Failure means a late or divergent Stop can overwrite the active turn's
+        working status or trigger duplicate auto-submission.
+        resident-fact: status: incoming_index < current_index、同 index 不同摘要
+        及非法 turn_id 均走 stop_stale_turn 且返回空帧。
+        """
+        incoming_steps = [
+            {"type": "USER_INPUT", "content": "turn0"},
+            {"type": "PLANNER_RESPONSE", "content": "r0"},
+            {"type": "USER_INPUT", "content": "turn2-divergent"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": suggestion("继续推进", gate="auto"),
+            },
+        ]
+        incoming_transcript = write_transcript(
+            self.root, "stale-matrix-incoming.jsonl", incoming_steps
+        )
+        newer_steps = [
+            *incoming_steps,
+            {"type": "USER_INPUT", "content": "turn4-active"},
+        ]
+        same_index_other_steps = [
+            {"type": "USER_INPUT", "content": "turn0"},
+            {"type": "PLANNER_RESPONSE", "content": "r0"},
+            {"type": "USER_INPUT", "content": "turn2-active"},
+        ]
+        cases = (
+            ("older", runtime.turn_user_identity(newer_steps)),
+            ("same-index-mismatch", runtime.turn_user_identity(same_index_other_steps)),
+            ("malformed-no-colon", "corrupt"),
+            ("malformed-negative", "-1:0123456789abcdef"),
+            ("malformed-empty-digest", "0:"),
+        )
+        for label, current_id in cases:
+            with self.subTest(case=label):
+                cid = f"c-stale-{label}"
+                target = self.root / f"osc-stale-{label}.log"
+                target.write_text(runtime.OSC_7501_WORKING, encoding="utf-8")
+                env = {"THE_PILOT_OSC_TARGET": str(target)}
+                write_json(
+                    state_path(self.state, cid),
+                    {"conversation_id": cid, "current_user_turn_id": current_id},
+                )
+                result = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "Stop",
+                    stdin=payload(
+                        cid,
+                        transcriptPath=str(incoming_transcript),
+                        terminationReason="NO_TOOL_CALL",
+                        fullyIdle=True,
+                        workspacePaths=[str(self.workspace)],
+                    ),
+                    extra_env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_WORKING
+                )
+                self.assertEqual(read_state(self.state, cid)["current_user_turn_id"], current_id)
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                cid_events = [item for item in events if item.get("cid") == cid]
+                self.assertTrue(any(item.get("event") == "stop_stale_turn" for item in cid_events))
+                self.assertFalse(any(item.get("event") == "stop_turn_caught_up" for item in cid_events))
+        self.assertEqual(send_calls(self.root), [])
+        self.assertTrue(runtime._is_stale_user_turn("2:0123456789abcdef", "corrupt"))
+        self.assertTrue(runtime._is_stale_user_turn("2:0123456789abcdef", "3:"))
+        self.assertTrue(runtime._is_stale_user_turn("2:0123456789abcdef", "3:abc:def"))
+
+    def test_mid_session_worker_dispatch_emits_done_without_stale_turn(self) -> None:
+        """A mid-session Orca worker dispatch on a retained terminal settles as done.
+
+        Failure means Stop disagrees with PreInvocation when a worker preamble
+        arrives at step index >= 4, falling into stop_stale_turn and leaving Orca
+        stuck in working.
+        resident-fact: worker: 保留的非 worker 终端在 step>=4 收到派工前缀时，
+        PreInvocation 与 Stop 对称识别为 worker 并直接输出 OSC 7501 done。
+        """
+        cid = "c-mid-worker"
+        target = self.root / "osc-mid-worker.log"
+        env = {"THE_PILOT_OSC_TARGET": str(target)}
+        # Two normal non-worker turns occupy step indices 0..3.
+        self.pre(cid, "普通任务 1", extra_env=env)
+        self.stop(cid, '完成 1。\n<!-- pilot: {"scene": "NONE"} -->', extra_env=env)
+        self.pre(cid, "普通任务 2", extra_env=env)
+        self.stop(cid, '完成 2。\n<!-- pilot: {"scene": "NONE"} -->', extra_env=env)
+        state_before_worker = read_state(self.state, cid)
+        self.assertTrue(state_before_worker["current_user_turn_id"].startswith("2:"))
+
+        # Step index 4 receives an Orca worker dispatch preamble.
+        worker_prompt = (
+            "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
+            "Task ID: task_mid456789\n"
+            "Dispatch ID: ctx_mid987654\n\n"
+            "Execute the worker task."
+        )
+        pre_worker = self.pre(cid, worker_prompt, extra_env=env)
+        self.assertEqual(pre_worker.returncode, 0, pre_worker.stderr)
+        self.assertEqual(json.loads(pre_worker.stdout), {})
+        # PreInvocation bypassed pilot so session state stayed at index 2.
+        self.assertEqual(
+            read_state(self.state, cid)["current_user_turn_id"],
+            state_before_worker["current_user_turn_id"],
+        )
+
+        target.write_text("", encoding="utf-8")
+        stop_worker = self.stop(cid, "Worker finished without pilot tag.", extra_env=env)
+        self.assertEqual(stop_worker.returncode, 0, stop_worker.stderr)
+        self.assertEqual(json.loads(stop_worker.stdout), {"decision": "allow"})
+        self.assertEqual(target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE)
+        self.assertEqual(send_calls(self.root), [])
+        events = [
+            json.loads(line)
+            for line in (self.state / "pilot.log").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        cid_events = [item for item in events if item.get("cid") == cid]
+        self.assertFalse(
+            any(
+                item.get("event") in {"stop_stale_turn", "stop_turn_caught_up", "stop_invalid_tag"}
+                for item in cid_events
+            )
+        )
+
+        # A subsequent direct non-worker turn at step index 6 resumes normal pilot control.
+        target.write_text("", encoding="utf-8")
+        pre_direct = self.pre(cid, "继续直接交互", extra_env=env)
+        self.assertEqual(pre_direct.returncode, 0, pre_direct.stderr)
+        self.assertTrue(read_state(self.state, cid)["current_user_turn_id"].startswith("6:"))
+        stop_direct = self.stop(cid, '直接回复。\n<!-- pilot: {"scene": "NONE"} -->', extra_env=env)
+        self.assertEqual(stop_direct.returncode, 0, stop_direct.stderr)
+        self.assertEqual(
+            target.read_text(encoding="utf-8"),
+            runtime.OSC_7501_WORKING + runtime.OSC_7501_DONE,
+        )
+
     def test_osc_duplicate_stop_after_auto_submit_stays_working(self) -> None:
         """A duplicate Stop on an accepted auto-submitted turn stays silent.
 

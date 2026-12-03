@@ -1406,7 +1406,12 @@ def is_dispatched_worker(steps: list[dict[str, Any]], text: str = "") -> bool:
         return True
     for step in steps[:4]:
         if step.get("type") == "USER_INPUT":
-            return bool(_has_worker_preamble(str(step.get("content") or "")))
+            if _has_worker_preamble(str(step.get("content") or "")):
+                return True
+            break
+    for step in reversed(steps):
+        if step.get("type") == "USER_INPUT":
+            return _has_worker_preamble(str(step.get("content") or ""))
     return False
 
 
@@ -1994,6 +1999,30 @@ def turn_user_identity(steps: list[dict[str, Any]]) -> str:
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
         return f"{index}:{digest}"
     return ""
+
+
+def _parse_user_turn_index(turn_id: str) -> int | None:
+    index_text, sep, digest = turn_id.partition(":")
+    if (
+        not sep
+        or not index_text
+        or not digest
+        or digest.strip() != digest
+        or ":" in digest
+        or not (index_text.isascii() and index_text.isdigit())
+    ):
+        return None
+    return int(index_text)
+
+
+def _is_stale_user_turn(current: str, incoming: str) -> bool:
+    if not current or current == "missing" or current == incoming:
+        return False
+    current_index = _parse_user_turn_index(current)
+    incoming_index = _parse_user_turn_index(incoming)
+    if current_index is None or incoming_index is None:
+        return True
+    return incoming_index <= current_index
 
 
 def _clear_delivery_request(state: dict[str, Any]) -> None:
@@ -3063,7 +3092,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             log_event("stop_state_corrupt", cid=conversation_id)
             return {"decision": "allow"}, OSC_7501_DONE
         current_user_turn = str(state.get("current_user_turn_id") or "")
-        if current_user_turn and current_user_turn != user_turn:
+        if _is_stale_user_turn(current_user_turn, user_turn):
             log_event(
                 "stop_stale_turn",
                 cid=conversation_id,
@@ -3073,7 +3102,22 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             # A newer PreInvocation already claimed this pane as working; an
             # obsolete Stop must never overwrite that active turn's status.
             return {"decision": "allow"}, ""
-        state["current_user_turn_id"] = user_turn
+        if current_user_turn and current_user_turn != user_turn:
+            state["candidates"] = []
+            state["candidate_turn_id"] = ""
+            state["auto_submitted_text"] = ""
+            _clear_delivery_confirmation(state)
+            if state.get("delivery_status") in {"accepted", "pending", "unknown"}:
+                state["delivery_status"] = "none"
+            state["current_user_turn_id"] = user_turn
+            log_event(
+                "stop_turn_caught_up",
+                cid=conversation_id,
+                previous=current_user_turn,
+                incoming=user_turn,
+            )
+        else:
+            state["current_user_turn_id"] = user_turn
         turn_steps = current_turn_steps(steps)
         unsettled_reason = ask_question_unsettled_reason(turn_steps)
         if unsettled_reason:
