@@ -5384,6 +5384,381 @@ class EngineTest(unittest.TestCase):
             runtime.OSC_7501_WORKING + runtime.OSC_7501_DONE,
         )
 
+    def test_delayed_mid_session_worker_stop_is_rejected_after_newer_direct_turn(
+        self,
+    ) -> None:
+        """A delayed mid-session worker Stop never overwrites a newer direct turn's working status.
+
+        Failure means a late Stop from an earlier worker turn emits OSC 7501
+        done or blocked:question after a newer direct PreInvocation already
+        claimed the pane as working, releasing or corrupting orchestration mail.
+        resident-fact: worker: 较新的直接回合 PreInvocation 登记后，旧 worker
+        回合（无论常规收束还是未结算 ask_question）的迟到 Stop 均判定为
+        stop_stale_turn 并返回空帧。
+        """
+        worker_prompt = (
+            "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
+            "Task ID: task_late456789\n"
+            "Dispatch ID: ctx_late987654\n\n"
+            "Execute the worker task."
+        )
+        for case, worker_reply in (
+            ("done", {"type": "PLANNER_RESPONSE", "content": "Worker finished."}),
+            (
+                "question",
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Need confirmation.",
+                    "tool_calls": [{"name": "ask_question", **ask_args(1)}],
+                },
+            ),
+        ):
+            with self.subTest(case=case):
+                cid = f"c-late-worker-{case}"
+                target = self.root / f"osc-late-worker-{case}.log"
+                env = {"THE_PILOT_OSC_TARGET": str(target)}
+                self.pre(cid, "普通任务 1", extra_env=env)
+                self.stop(cid, '完成 1。\n<!-- pilot: {"scene": "NONE"} -->', extra_env=env)
+                self.pre(cid, "普通任务 2", extra_env=env)
+                self.stop(cid, '完成 2。\n<!-- pilot: {"scene": "NONE"} -->', extra_env=env)
+
+                # Mid-session worker turn at index 4 completes in an older snapshot.
+                self.pre(cid, worker_prompt, extra_env=env)
+                existing_steps, _ = runtime.read_steps(
+                    str(self.root / f"transcript-{cid}.jsonl")
+                )
+                worker_snapshot = existing_steps + [worker_reply]
+                stale_worker_transcript = write_transcript(
+                    self.root, f"{cid}-worker-stale.jsonl", worker_snapshot
+                )
+                write_transcript(
+                    self.root,
+                    f"transcript-{cid}.jsonl",
+                    [worker_reply],
+                    append=True,
+                )
+
+                # A newer direct turn at index 6 starts and claims the pane as working.
+                target.write_text("", encoding="utf-8")
+                pre_direct = self.pre(cid, "新直接回合", extra_env=env)
+                self.assertEqual(pre_direct.returncode, 0, pre_direct.stderr)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_WORKING
+                )
+                direct_turn_id = read_state(self.state, cid)["current_user_turn_id"]
+                self.assertTrue(direct_turn_id.startswith("6:"))
+
+                # Delayed Stop for the worker turn at index 4 must stay silent.
+                delayed = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "Stop",
+                    stdin=payload(
+                        cid,
+                        transcriptPath=str(stale_worker_transcript),
+                        terminationReason="NO_TOOL_CALL",
+                        fullyIdle=True,
+                        workspacePaths=[str(self.workspace)],
+                    ),
+                    extra_env=env,
+                )
+                self.assertEqual(delayed.returncode, 0, delayed.stderr)
+                self.assertEqual(json.loads(delayed.stdout), {"decision": "allow"})
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_WORKING
+                )
+                self.assertEqual(
+                    read_state(self.state, cid)["current_user_turn_id"], direct_turn_id
+                )
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                cid_events = [item for item in events if item.get("cid") == cid]
+                self.assertTrue(
+                    any(item.get("event") == "stop_stale_turn" for item in cid_events)
+                )
+        self.assertEqual(send_calls(self.root), [])
+
+    def test_stop_catchup_reconciles_loop_wave_at_cap_and_fails_closed_when_unverified(
+        self,
+    ) -> None:
+        """Catch-up reconciles missed-PreInvocation loop_next once and fails closed when unverified.
+
+        Failure means a missed PreInvocation on a loop_next turn loses the wave
+        advance and exceeds max_waves, double-advances on duplicate Stop, or
+        submits another wave when multi-turn gaps or unreadable input prevent
+        wave accounting.
+        resident-fact: loop: Stop 追赶通过统一回合入口转换一次性推进 wave，
+        达末波上限时触发 loop_budget_exhausted 拦截超限投递；无法核实波次
+        账务（跨多回合、截断输入、遗漏 loop 控制命令）时清空循环并拦截后续
+        loop_next。
+        """
+        # 1. Missed PreInvocation on wave 1 -> 2 at a 2-wave cap must NOT submit wave 3.
+        cid_cap = "c-catchup-loop-cap"
+        target_cap = self.root / "osc-catchup-loop-cap.log"
+        env_cap = {"THE_PILOT_OSC_TARGET": str(target_cap)}
+        next_prompt = "开启下一波全量复审与收敛"
+        start_res = self.pre(cid_cap, ",loop 2 根治问题", extra_env=env_cap)
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        wave1_stop = self.stop(
+            cid_cap,
+            f'第 1 波完成。\n<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+            extra_env=env_cap,
+        )
+        self.assertEqual(wave1_stop.returncode, 0, wave1_stop.stderr)
+        self.assertEqual(len(send_calls(self.root)), 1)
+        self.assertEqual(read_state(self.state, cid_cap)["loop"]["wave"], 1)
+
+        # Wave 2 enters WITHOUT PreInvocation, then finishes with another loop=next.
+        target_cap.write_text("", encoding="utf-8")
+        cap_history, _ = runtime.read_steps(
+            str(self.root / f"transcript-{cid_cap}.jsonl")
+        )
+        wave2_steps = cap_history + [
+            {"type": "USER_INPUT", "content": next_prompt},
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": f'第 2 波完成。\n<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+            },
+        ]
+        wave2_transcript = write_transcript(
+            self.root, f"{cid_cap}-wave2.jsonl", wave2_steps
+        )
+        wave2_stop = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "Stop",
+            stdin=payload(
+                cid_cap,
+                transcriptPath=str(wave2_transcript),
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+                workspacePaths=[str(self.workspace)],
+            ),
+            extra_env=env_cap,
+        )
+        self.assertEqual(wave2_stop.returncode, 0, wave2_stop.stderr)
+        self.assertEqual(target_cap.read_text(encoding="utf-8"), runtime.OSC_7501_DONE)
+        # No wave 3 auto-submit happened; loop is exhausted and cleared.
+        self.assertEqual(len(send_calls(self.root)), 1)
+        self.assertNotIn("loop", read_state(self.state, cid_cap))
+        cap_events = [
+            json.loads(line)
+            for line in (self.state / "pilot.log").read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line).get("cid") == cid_cap
+        ]
+        self.assertTrue(
+            any(
+                item.get("event") == "loop_wave_advanced" and item.get("wave") == 2
+                for item in cap_events
+            )
+        )
+        self.assertTrue(
+            any(
+                item.get("event") == "loop_budget_exhausted"
+                and item.get("wave") == 2
+                and item.get("max_waves") == 2
+                for item in cap_events
+            )
+        )
+
+        # 2. Exactly-once advancement on a 3-wave loop across duplicate Stop calls.
+        cid_once = "c-catchup-loop-once"
+        self.pre(cid_once, ",loop 3 多波收敛")
+        self.stop(
+            cid_once,
+            f'第 1 波完成。\n<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "pause", "loop": "next", "1": "{next_prompt}"}} -->',
+        )
+        once_history, _ = runtime.read_steps(
+            str(self.root / f"transcript-{cid_once}.jsonl")
+        )
+        once_steps = once_history + [
+            {"type": "USER_INPUT", "content": ",1"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": '等待子会话。\n<!-- pilot: {"scene": "NONE"} -->',
+            },
+        ]
+        once_transcript = write_transcript(
+            self.root, f"{cid_once}-wave2.jsonl", once_steps
+        )
+        for _ in range(2):
+            res = run_engine(
+                self.root,
+                self.gemini,
+                self.state,
+                "hook",
+                "--event",
+                "Stop",
+                stdin=payload(
+                    cid_once,
+                    transcriptPath=str(once_transcript),
+                    terminationReason="NO_TOOL_CALL",
+                    fullyIdle=True,
+                    workspacePaths=[str(self.workspace)],
+                ),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(read_state(self.state, cid_once)["loop"]["wave"], 2)
+
+        # 3. Unverified catch-up cases suppress further loop_next delivery fail-closed.
+        sends_before_unverified = len(send_calls(self.root))
+        unverified_cases = (
+            (
+                "multi-gap",
+                [
+                    {"type": "USER_INPUT", "content": next_prompt},
+                    {"type": "PLANNER_RESPONSE", "content": "missed stop"},
+                    {"type": "USER_INPUT", "content": "另一回合"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+                    },
+                ],
+                "multiple_turns_skipped",
+            ),
+            (
+                "truncated-input",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "content": next_prompt,
+                        "truncated_fields": ["content"],
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+                    },
+                ],
+                "user_input_truncated",
+            ),
+            (
+                "missed-loop-cmd",
+                [
+                    {"type": "USER_INPUT", "content": ",loop off"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+                    },
+                ],
+                "missed_loop_command",
+            ),
+        )
+        for label, extra_steps, expected_reason in unverified_cases:
+            with self.subTest(unverified=label):
+                cid = f"c-catchup-unverified-{label}"
+                target = self.root / f"osc-unverified-{label}.log"
+                env = {"THE_PILOT_OSC_TARGET": str(target)}
+                self.pre(cid, ",loop 3 兜底测试", extra_env=env)
+                self.stop(
+                    cid,
+                    f'第 1 波完成。\n<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "pause", "loop": "next", "1": "{next_prompt}"}} -->',
+                    extra_env=env,
+                )
+                sends_after_wave1 = len(send_calls(self.root))
+                target.write_text("", encoding="utf-8")
+                unverified_history, _ = runtime.read_steps(
+                    str(self.root / f"transcript-{cid}.jsonl")
+                )
+                unverified_transcript = write_transcript(
+                    self.root,
+                    f"{cid}-stop.jsonl",
+                    unverified_history + extra_steps,
+                )
+                res = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "Stop",
+                    stdin=payload(
+                        cid,
+                        transcriptPath=str(unverified_transcript),
+                        terminationReason="NO_TOOL_CALL",
+                        fullyIdle=True,
+                        workspacePaths=[str(self.workspace)],
+                    ),
+                    extra_env=env,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE)
+                self.assertEqual(len(send_calls(self.root)), sends_after_wave1)
+                self.assertNotIn("loop", read_state(self.state, cid))
+                cid_events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip() and json.loads(line).get("cid") == cid
+                ]
+                self.assertTrue(
+                    any(
+                        item.get("event") == "loop_accounting_unverified"
+                        and item.get("reason") == expected_reason
+                        for item in cid_events
+                    )
+                )
+                self.assertTrue(
+                    any(item.get("event") == "loop_inactive" for item in cid_events)
+                )
+        self.assertEqual(len(send_calls(self.root)), sends_before_unverified + 3)
+
+        # 4. PreInvocation with missing transcript identity preserves active loop and adopts turn id.
+        cid_missing = "c-missing-turn-id"
+        steps_missing = [
+            {"type": "USER_INPUT", "content": ",loop 3 保留波次"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": '已完成。\n<!-- pilot: {"scene": "NONE"} -->',
+            },
+        ]
+        write_json(
+            state_path(self.state, cid_missing),
+            {
+                "conversation_id": cid_missing,
+                "current_user_turn_id": "missing",
+                "consecutive_auto_turns": 2,
+                "loop": {"wave": 2, "max_waves": 3, "goal": "保留波次"},
+            },
+        )
+        missing_transcript = write_transcript(
+            self.root, f"{cid_missing}.jsonl", steps_missing
+        )
+        res_missing = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "Stop",
+            stdin=payload(
+                cid_missing,
+                transcriptPath=str(missing_transcript),
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+                workspacePaths=[str(self.workspace)],
+            ),
+        )
+        self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+        saved_missing = read_state(self.state, cid_missing)
+        self.assertEqual(
+            saved_missing["current_user_turn_id"],
+            runtime.turn_user_identity(steps_missing),
+        )
+        self.assertEqual(saved_missing["loop"]["wave"], 2)
+        self.assertEqual(saved_missing["consecutive_auto_turns"], 2)
+
     def test_osc_duplicate_stop_after_auto_submit_stays_working(self) -> None:
         """A duplicate Stop on an accepted auto-submitted turn stays silent.
 

@@ -2025,6 +2025,232 @@ def _is_stale_user_turn(current: str, incoming: str) -> bool:
     return incoming_index <= current_index
 
 
+def _reject_stale_stop_turn(
+    conversation_id: str, current_user_turn: str, user_turn: str
+) -> bool:
+    if not _is_stale_user_turn(current_user_turn, user_turn):
+        return False
+    log_event(
+        "stop_stale_turn",
+        cid=conversation_id,
+        current=current_user_turn,
+        incoming=user_turn,
+    )
+    return True
+
+
+def _stop_turn_is_stale_in_session(conversation_id: str, user_turn: str) -> bool:
+    if not user_turn:
+        return False
+    with state_lock(conversation_id):
+        state = load_state(conversation_id)
+    if not isinstance(state, dict):
+        return False
+    return _reject_stale_stop_turn(
+        conversation_id, str(state.get("current_user_turn_id") or ""), user_turn
+    )
+
+
+def _parse_control_commands(
+    text: str,
+) -> tuple[str, str, tuple[bool, str], dict[str, Any] | None]:
+    worker_target = worker_command_target(text)
+    mode_target = _named_command(text, {"mode"}, {"gate", "confirm", "off", "status"})
+    re_review = parse_re_review_command(text)
+    loop_cmd = parse_loop_command(text)
+    return worker_target, mode_target, re_review, loop_cmd
+
+
+def _apply_turn_entry(
+    conversation_id: str,
+    state: dict[str, Any],
+    *,
+    user_turn: str,
+    text: str,
+    is_control_cmd: bool,
+    allow_manual_unfreeze: bool = True,
+) -> tuple[list[Any], str, str, str, tuple[int, int] | None]:
+    """Apply the single authoritative user-turn entry transition to session state."""
+    state["current_user_turn_id"] = user_turn or "missing"
+    auto_text = str(state.get("auto_submitted_text") or "")
+    manual_input = not auto_text or text != auto_text
+    pending_req = str(state.get("delivery_request_id") or "")
+    unconfirmed_req = str(state.get("unconfirmed_request_id") or "")
+    _clear_delivery_confirmation(state)
+    if manual_input:
+        if allow_manual_unfreeze:
+            state["consecutive_auto_turns"] = 0
+    elif pending_req:
+        state.update(last_confirmed_request_id=pending_req, delivery_status="none")
+    elif unconfirmed_req and state.get("delivery_status") == "unknown":
+        state["delivery_status"] = "none"
+        log_event(
+            "auto_submitted",
+            cid=conversation_id,
+            scene=str(state.get("scene") or ""),
+            request_id=unconfirmed_req,
+            verified=True,
+            late=True,
+        )
+    if (
+        state.get("delivery_status") in {"pending", "unknown"}
+        and manual_input
+        and allow_manual_unfreeze
+    ):
+        previous_status = str(state.get("delivery_status") or "")
+        state["delivery_status"] = "cleared"
+        state["last_settled_turn_id"] = ""
+        log_event(
+            "delivery_state_cleared",
+            cid=conversation_id,
+            status=previous_status,
+        )
+    elif state.get("delivery_status") not in {"pending", "unknown"}:
+        state["delivery_status"] = "none"
+    state["auto_submitted_text"] = ""
+    candidates = state.get("candidates") or []
+    candidate_turn = str(state.get("candidate_turn_id") or "")
+    state["candidates"] = []
+    state["candidate_turn_id"] = ""
+
+    candidate, note = _command_parts(text, comma=True)
+    advanced_wave: tuple[int, int] | None = None
+    if (
+        not is_control_cmd
+        and _matched_loop_next_candidate(
+            candidates,
+            text=text,
+            manual_input=manual_input,
+            candidate_index=candidate,
+        )
+        is not None
+    ):
+        active_loop = _active_loop(state)
+        if active_loop is not None and active_loop["wave"] < active_loop["max_waves"]:
+            active_loop["wave"] += 1
+            advanced_wave = (active_loop["wave"], active_loop["max_waves"])
+    return candidates, candidate_turn, candidate, note, advanced_wave
+
+
+def _caught_up_user_input(
+    steps: list[dict[str, Any]], current_user_turn: str
+) -> tuple[str | None, str]:
+    """Return `(user_text, "")` when exactly one readable user turn elapsed."""
+    current_index = _parse_user_turn_index(current_user_turn)
+    if current_index is None:
+        return None, "unparseable_current_turn"
+    newer_user_steps = [
+        step
+        for index, step in enumerate(steps)
+        if index > current_index and step.get("type") == "USER_INPUT"
+    ]
+    if len(newer_user_steps) != 1:
+        return None, "multiple_turns_skipped"
+    step = newer_user_steps[0]
+    if "content" in _truncated_fields(step) or not isinstance(step.get("content"), str):
+        return None, "user_input_truncated"
+    return extract_user_text(step["content"]), ""
+
+
+def _reconcile_stop_catch_up(
+    conversation_id: str,
+    state: dict[str, Any],
+    *,
+    steps: list[dict[str, Any]],
+    previous_user_turn: str,
+    user_turn: str,
+) -> None:
+    """Reconcile a missed PreInvocation when Stop observes a strictly newer user turn."""
+    advanced_wave: tuple[int, int] | None = None
+    loop_cleared = False
+    unverified_reason = ""
+    if previous_user_turn == "missing":
+        has_loop_next = any(
+            isinstance(item, dict) and item.get("loop_next") is True
+            for item in (state.get("candidates") or [])
+        )
+        if has_loop_next:
+            unverified_reason = "missing_previous_turn"
+        if (
+            state.get("candidates")
+            or state.get("auto_submitted_text")
+            or state.get("delivery_status") in {"accepted", "pending", "unknown"}
+        ):
+            _apply_turn_entry(
+                conversation_id,
+                state,
+                user_turn=user_turn,
+                text="",
+                is_control_cmd=True,
+                allow_manual_unfreeze=not has_loop_next,
+            )
+        else:
+            state["current_user_turn_id"] = user_turn
+    else:
+        caught_up_text, unverified_reason = _caught_up_user_input(
+            steps, previous_user_turn
+        )
+        if caught_up_text is not None:
+            worker_target, mode_target, (is_rr, _), loop_cmd = _parse_control_commands(
+                caught_up_text
+            )
+            is_control_cmd = bool(
+                worker_target or mode_target or is_rr or loop_cmd is not None
+            )
+            if is_rr or (
+                loop_cmd is not None and loop_cmd.get("action") in {"start", "off"}
+            ):
+                unverified_reason = "missed_loop_command"
+            elif not caught_up_text:
+                unverified_reason = "user_input_empty"
+            _, _, _, _, advanced_wave = _apply_turn_entry(
+                conversation_id,
+                state,
+                user_turn=user_turn,
+                text=caught_up_text,
+                is_control_cmd=is_control_cmd or bool(unverified_reason),
+                allow_manual_unfreeze=(unverified_reason != "user_input_empty"),
+            )
+        else:
+            _apply_turn_entry(
+                conversation_id,
+                state,
+                user_turn=user_turn,
+                text="",
+                is_control_cmd=True,
+                allow_manual_unfreeze=(unverified_reason == "multiple_turns_skipped"),
+            )
+    if unverified_reason and state.pop("loop", None) is not None:
+        loop_cleared = True
+        _commit_loop_state(conversation_id, state, "stop_catchup_loop_unverified")
+        log_event(
+            "loop_accounting_unverified",
+            cid=conversation_id,
+            reason=unverified_reason,
+            previous=previous_user_turn,
+            incoming=user_turn,
+        )
+    elif advanced_wave is not None:
+        _commit_loop_state(conversation_id, state, "stop_catchup_loop_advance")
+        log_event(
+            "loop_wave_advanced",
+            cid=conversation_id,
+            wave=advanced_wave[0],
+            max_waves=advanced_wave[1],
+            source="stop_catchup",
+        )
+    elif not save_state(conversation_id, state):
+        log_event("stop_catchup_state_save_failed", cid=conversation_id)
+    log_event(
+        "stop_turn_caught_up",
+        cid=conversation_id,
+        previous=previous_user_turn,
+        incoming=user_turn,
+        wave_advanced=advanced_wave is not None,
+        loop_cleared=loop_cleared,
+    )
+
+
 def _clear_delivery_request(state: dict[str, Any]) -> None:
     state.update(delivery_request_id="", delivery_deadline_at=0.0)
 
@@ -2492,10 +2718,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     reexec_output = _sync_and_maybe_reexec("PreInvocation", payload)
     if reexec_output is not None:
         return reexec_output
-    worker_target = worker_command_target(text)
-    mode_target = _named_command(text, {"mode"}, {"gate", "confirm", "off", "status"})
-    is_rr, rr_focus = parse_re_review_command(text)
-    loop_cmd = parse_loop_command(text)
+    worker_target, mode_target, (is_rr, rr_focus), loop_cmd = _parse_control_commands(text)
     is_control_cmd = bool(worker_target or mode_target or is_rr or loop_cmd is not None)
     config, config_status, config_err = load_config()
     profile, profile_status, profile_err = load_profile()
@@ -2574,57 +2797,14 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             worker_reload_msg = compile_worker_hot_reload(cur_workers, cur_models)
             state["worker_reload_checkpoint"] = last_checkpoint
         state.update(loaded_worker_agents=cur_workers, loaded_worker_models=cur_models)
-        state["current_user_turn_id"] = user_turn or "missing"
-        auto_text = str(state.get("auto_submitted_text") or "")
-        manual_input = not auto_text or text != auto_text
-        pending_req = str(state.get("delivery_request_id") or "")
-        unconfirmed_req = str(state.get("unconfirmed_request_id") or "")
-        _clear_delivery_confirmation(state)
-        if manual_input:
-            state["consecutive_auto_turns"] = 0
-        elif pending_req:
-            state.update(last_confirmed_request_id=pending_req, delivery_status="none")
-        elif unconfirmed_req and state.get("delivery_status") == "unknown":
-            state["delivery_status"] = "none"
-            log_event(
-                "auto_submitted", cid=conversation_id, scene=str(state.get("scene") or ""),
-                request_id=unconfirmed_req, verified=True, late=True,
-            )
-        if state.get("delivery_status") in {"pending", "unknown"} and manual_input:
-            previous_status = str(state.get("delivery_status") or "")
-            state["delivery_status"] = "cleared"
-            state["last_settled_turn_id"] = ""
-            log_event(
-                "delivery_state_cleared",
-                cid=conversation_id,
-                status=previous_status,
-            )
-        elif state.get("delivery_status") not in {"pending", "unknown"}:
-            state["delivery_status"] = "none"
-        state["auto_submitted_text"] = ""
-        candidates = state.get("candidates") or []
-        candidate_turn = str(state.get("candidate_turn_id") or "")
-        state["candidates"] = []
-        state["candidate_turn_id"] = ""
-
-        candidate, note = _command_parts(text, comma=True)
-        advanced_wave: tuple[int, int] | None = None
-        loop_mutated = False
-        if (
-            not is_control_cmd
-            and _matched_loop_next_candidate(
-                candidates,
-                text=text,
-                manual_input=manual_input,
-                candidate_index=candidate,
-            )
-            is not None
-        ):
-            active_loop = _active_loop(state)
-            if active_loop is not None and active_loop["wave"] < active_loop["max_waves"]:
-                active_loop["wave"] += 1
-                advanced_wave = (active_loop["wave"], active_loop["max_waves"])
-                loop_mutated = True
+        candidates, candidate_turn, candidate, note, advanced_wave = _apply_turn_entry(
+            conversation_id,
+            state,
+            user_turn=user_turn,
+            text=text,
+            is_control_cmd=is_control_cmd,
+        )
+        loop_mutated = advanced_wave is not None
 
         if worker_target:
             if worker_target == "status":
@@ -3058,19 +3238,26 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
         return {"decision": "allow"}, OSC_7501_DONE
     transcript_path = payload.get("transcriptPath")
     steps, complete = read_steps(transcript_path)
+    user_turn = turn_user_identity(steps)
+    worker_turn = is_dispatched_worker(steps)
     if steps and ask_question_unsettled_reason(current_turn_steps(steps)):
-        if not complete or is_dispatched_worker(steps):
+        if not complete or worker_turn:
             # A question UI is open without a settled answer. Pressing Enter
             # from an orchestration delivery would answer it by accident.
+            if _stop_turn_is_stale_in_session(conversation_id, user_turn):
+                return {"decision": "allow"}, ""
             return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
     if not complete:
+        if _stop_turn_is_stale_in_session(conversation_id, user_turn):
+            return {"decision": "allow"}, ""
         log_event("stop_transcript_incomplete", cid=conversation_id)
         return {"decision": "allow"}, OSC_7501_DONE
-    if not steps or is_dispatched_worker(steps):
+    if not steps or worker_turn:
+        if _stop_turn_is_stale_in_session(conversation_id, user_turn):
+            return {"decision": "allow"}, ""
         return {"decision": "allow"}, OSC_7501_DONE
 
     turn_id = turn_identity(steps)
-    user_turn = turn_user_identity(steps)
     if not user_turn:
         log_event("stop_turn_identity_missing", cid=conversation_id)
         return {"decision": "allow"}, OSC_7501_DONE
@@ -3092,29 +3279,17 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             log_event("stop_state_corrupt", cid=conversation_id)
             return {"decision": "allow"}, OSC_7501_DONE
         current_user_turn = str(state.get("current_user_turn_id") or "")
-        if _is_stale_user_turn(current_user_turn, user_turn):
-            log_event(
-                "stop_stale_turn",
-                cid=conversation_id,
-                current=current_user_turn,
-                incoming=user_turn,
-            )
+        if _reject_stale_stop_turn(conversation_id, current_user_turn, user_turn):
             # A newer PreInvocation already claimed this pane as working; an
             # obsolete Stop must never overwrite that active turn's status.
             return {"decision": "allow"}, ""
         if current_user_turn and current_user_turn != user_turn:
-            state["candidates"] = []
-            state["candidate_turn_id"] = ""
-            state["auto_submitted_text"] = ""
-            _clear_delivery_confirmation(state)
-            if state.get("delivery_status") in {"accepted", "pending", "unknown"}:
-                state["delivery_status"] = "none"
-            state["current_user_turn_id"] = user_turn
-            log_event(
-                "stop_turn_caught_up",
-                cid=conversation_id,
-                previous=current_user_turn,
-                incoming=user_turn,
+            _reconcile_stop_catch_up(
+                conversation_id,
+                state,
+                steps=steps,
+                previous_user_turn=current_user_turn,
+                user_turn=user_turn,
             )
         else:
             state["current_user_turn_id"] = user_turn
