@@ -148,6 +148,10 @@ SYNC_ASK_QUESTION_TOOLS = frozenset(
 ASYNC_ASK_QUESTION_TOOLS = frozenset({"request_user_input_async"})
 ASK_QUESTION_TOOLS = SYNC_ASK_QUESTION_TOOLS | ASYNC_ASK_QUESTION_TOOLS
 TOOL_RESPONSE_STEP_TYPES = frozenset({"GENERIC", "TOOL_RESPONSE"})
+RESPONSE_METADATA_HEADERS = frozenset({"created at", "completed at", "duration"})
+TERMINAL_TOOL_RESPONSE_STATUSES = frozenset(
+    {"DONE", "ERROR", "CANCELLED", "CANCELED", "INVALID"}
+)
 # `transcript.jsonl` truncates these fields; `transcript_full.jsonl` keeps the
 # same non-empty line indices with the complete values.
 TRUNCATING_STEP_FIELDS = frozenset({"content", "tool_calls"})
@@ -1709,12 +1713,18 @@ def _positional_tool_responses(
 
 def _is_response_header(line: str) -> bool:
     header, colon, _ = line.partition(":")
-    return bool(colon) and " ".join(header.lower().split()) in {"created at", "completed at"}
+    return bool(colon) and " ".join(header.lower().split()) in RESPONSE_METADATA_HEADERS
 
 
 def _answer_body_lines(content: str) -> list[str]:
-    """Return the answer lines without the runtime's timestamp header."""
-    return [line for line in content.splitlines() if not _is_response_header(line)]
+    """Return answer lines after stripping leading runtime metadata headers."""
+    lines = content.splitlines()
+    start = 0
+    while start < len(lines) and (
+        not lines[start].strip() or _is_response_header(lines[start])
+    ):
+        start += 1
+    return lines[start:]
 
 
 def _expected_question_count(
@@ -1853,17 +1863,56 @@ def _response_unsettled_reason(response: Any) -> str | None:
     return None
 
 
-def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | None:
-    """Return why the turn still waits on the user, or None when it does not.
+def _sync_question_picker_open(response: Any) -> bool:
+    """Return whether a synchronous question call still lacks a terminal response."""
+    return (
+        not isinstance(response, dict)
+        or str(response.get("status") or "").upper()
+        not in TERMINAL_TOOL_RESPONSE_STATUSES
+    )
 
-    A synchronous question tool blocks inside the current user turn: the
-    runtime appends its positional tool response and resumes the planner in
-    the same turn once the user answers. Only a `DONE` owner receipt answering
-    exactly the declared question count settles the call — numbered `A1:`
-    lines for `ask_question`, or a structured `answers` object for
-    `AskUserQuestion` / `request_user_input`. An async question is never
-    settled by its enqueue receipt — it waits for the next user turn.
+
+def _question_decision_unsettled_reason(
+    planner_step: dict[str, Any], call: dict[str, Any], response: Any
+) -> str | None:
+    """Return why one question call does not settle its user decision."""
+    if call.get("name") not in SYNC_ASK_QUESTION_TOOLS:
+        # `request_user_input_async`: its enqueue receipt only proves
+        # delivery; it stays pending until a new user turn.
+        return "async_question"
+    expected_count, args_reason = _expected_question_count(planner_step, call)
+    if expected_count is None:
+        return args_reason or "invalid_question_args"
+    reason = _response_unsettled_reason(response)
+    if reason:
+        return reason
+    body_lines = _answer_body_lines(response["content"])
+    if not _answer_receipt_settled(
+        str(call.get("name") or ""), body_lines, expected_count
+    ):
+        return "invalid_answer_receipt"
+    return None
+
+
+def _inspect_turn_questions(
+    turn_steps: list[dict[str, Any]],
+) -> tuple[str | None, bool]:
+    """Classify a turn's question decision state and physical picker state.
+
+    Returns `(unsettled_reason, picker_open)` in a single pass:
+    - `unsettled_reason` is the first deterministic reason any question call in
+      the turn lacks a positive, complete answer receipt (blocking Turn Pilot
+      suggestions and auto-submit).
+    - `picker_open` is True only when a synchronous question call on the final
+      `PLANNER_RESPONSE` step still lacks a terminal tool response (indicating
+      an interactive picker may still own the terminal input).
     """
+    last_planner_index = -1
+    for index, step in enumerate(turn_steps):
+        if step.get("type") == "PLANNER_RESPONSE":
+            last_planner_index = index
+    first_reason: str | None = None
+    picker_open = False
     for index, step in enumerate(turn_steps):
         if step.get("type") != "PLANNER_RESPONSE":
             continue
@@ -1879,23 +1928,32 @@ def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | Non
             continue
         responses = _positional_tool_responses(turn_steps, index)
         for offset, call in questions:
-            if call.get("name") not in SYNC_ASK_QUESTION_TOOLS:
-                # `request_user_input_async`: its enqueue receipt only proves
-                # delivery; it stays pending until a new user turn.
-                return "async_question"
-            expected_count, args_reason = _expected_question_count(step, call)
-            if expected_count is None:
-                return args_reason or "invalid_question_args"
             response = responses[offset] if offset < len(responses) else None
-            reason = _response_unsettled_reason(response)
-            if reason:
-                return reason
-            body_lines = _answer_body_lines(response["content"])
-            if not _answer_receipt_settled(
-                str(call.get("name") or ""), body_lines, expected_count
+            if (
+                index == last_planner_index
+                and call.get("name") in SYNC_ASK_QUESTION_TOOLS
+                and _sync_question_picker_open(response)
             ):
-                return "invalid_answer_receipt"
-    return None
+                picker_open = True
+            if first_reason is None:
+                first_reason = _question_decision_unsettled_reason(
+                    step, call, response
+                )
+    return first_reason, picker_open
+
+
+def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | None:
+    """Return why the turn still waits on the user, or None when it does not.
+
+    A synchronous question tool blocks inside the current user turn: the
+    runtime appends its positional tool response and resumes the planner in
+    the same turn once the user answers. Only a `DONE` owner receipt answering
+    exactly the declared question count settles the call — numbered `A1:`
+    lines for `ask_question`, or a structured `answers` object for
+    `AskUserQuestion` / `request_user_input`. An async question is never
+    settled by its enqueue receipt — it waits for the next user turn.
+    """
+    return _inspect_turn_questions(turn_steps)[0]
 
 
 def _session_digest(conversation_id: str) -> str:
@@ -3240,13 +3298,17 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     steps, complete = read_steps(transcript_path)
     user_turn = turn_user_identity(steps)
     worker_turn = is_dispatched_worker(steps)
-    if steps and ask_question_unsettled_reason(current_turn_steps(steps)):
-        if not complete or worker_turn:
-            # A question UI is open without a settled answer. Pressing Enter
-            # from an orchestration delivery would answer it by accident.
-            if _stop_turn_is_stale_in_session(conversation_id, user_turn):
-                return {"decision": "allow"}, ""
-            return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
+    turn_steps = current_turn_steps(steps) if steps else []
+    unsettled_reason, picker_open = (
+        _inspect_turn_questions(turn_steps) if turn_steps else (None, False)
+    )
+    if picker_open and (not complete or worker_turn):
+        # A synchronous question picker is still open without a terminal tool
+        # response. Pressing Enter from an orchestration delivery would answer
+        # it by accident.
+        if _stop_turn_is_stale_in_session(conversation_id, user_turn):
+            return {"decision": "allow"}, ""
+        return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
     if not complete:
         if _stop_turn_is_stale_in_session(conversation_id, user_turn):
             return {"decision": "allow"}, ""
@@ -3293,8 +3355,6 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             )
         else:
             state["current_user_turn_id"] = user_turn
-        turn_steps = current_turn_steps(steps)
-        unsettled_reason = ask_question_unsettled_reason(turn_steps)
         if unsettled_reason:
             clear_suggestion(state)
             save_state(conversation_id, state)
@@ -3302,8 +3362,12 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 "stop_waiting_ask_question",
                 cid=conversation_id,
                 reason=unsettled_reason,
+                picker_open=picker_open,
             )
-            return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
+            return (
+                {"decision": "allow"},
+                OSC_7501_WAITING_QUESTION if picker_open else OSC_7501_DONE,
+            )
         status = str(state.get("delivery_status") or "")
         request_id = str(state.get("delivery_request_id") or "")
         if (

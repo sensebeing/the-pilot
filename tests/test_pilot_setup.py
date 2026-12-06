@@ -3693,6 +3693,186 @@ class EngineTest(unittest.TestCase):
                         log,
                     )
 
+    def test_duration_metadata_header_settles_and_strips_prefix_only(self) -> None:
+        """Tool-response metadata headers strip only leading Created/Completed/Duration lines.
+
+        Failure means CLI receipts carrying `Duration:` misclassify answered
+        questions as invalid receipts (blocking suggestions or locking OSC 7501),
+        or prefix stripping corrupts multi-line answers that mention header names.
+        resident-fact: ask-question: 前置 Created At/Completed At/Duration 头在
+        三种提问工具上正常结算；仅剥离头部前缀以保留正文内同名行，纯头部仍判
+        empty_answer，前置非头文本仍判 invalid_answer_receipt。
+        """
+        duration_header = (
+            "Created At: 2026-12-06T00:20:44+08:00\n"
+            "Completed At: 2026-12-06T00:26:57+08:00\n"
+            "Duration: 6m13s\n"
+        )
+        tool_cases = (
+            ("ask-question", "ask_question", duration_header + "A1: 选方案 A"),
+            (
+                "ask-user-question",
+                "AskUserQuestion",
+                duration_header + '{"answers": {"q1": "选方案 A"}}',
+            ),
+            (
+                "request-user-input",
+                "request_user_input",
+                duration_header + '{"answers": {"q1": {"answers": ["选方案 A"]}}}',
+            ),
+        )
+        for label, tool, receipt in tool_cases:
+            for outcome, final_text, expected_sends, expected_enter, expected_osc in (
+                ("auto", suggestion("按方案 A 推进", gate="auto"), 1, True, ""),
+                (
+                    "pause",
+                    suggestion("按方案 A 推进", gate="pause"),
+                    1,
+                    False,
+                    runtime.OSC_7501_WAITING_QUESTION,
+                ),
+                (
+                    "none",
+                    '已完成确认。\n<!-- pilot: {"scene": "NONE"} -->',
+                    0,
+                    None,
+                    runtime.OSC_7501_DONE,
+                ),
+            ):
+                with self.subTest(tool=label, outcome=outcome):
+                    session = f"c-duration-{label}-{outcome}"
+                    target = self.root / f"osc-{session}.log"
+                    steps = [
+                        {"type": "USER_INPUT", "content": "选哪个方案"},
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "content": "需要你确认方案。",
+                            "tool_calls": [{"name": tool, **ask_args(1)}],
+                        },
+                        {"type": "TOOL_RESPONSE", "status": "DONE", "content": receipt},
+                        {"type": "PLANNER_RESPONSE", "content": final_text},
+                    ]
+                    before = len(send_calls(self.root))
+                    result = self.stop(
+                        session,
+                        "",
+                        steps=steps,
+                        extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    sends = send_calls(self.root)[before:]
+                    self.assertEqual(len(sends), expected_sends)
+                    if expected_enter is not None:
+                        self.assertEqual("--enter" in sends[0], expected_enter)
+                    emitted = target.read_text(encoding="utf-8") if target.exists() else ""
+                    self.assertEqual(emitted, expected_osc)
+                    log = (self.state / "pilot.log").read_text(encoding="utf-8")
+                    self.assertNotIn(
+                        f'"event": "stop_waiting_ask_question", "cid": "{session}"',
+                        log,
+                    )
+
+        # Prefix-only stripping preserves header-like lines inside a multi-line answer.
+        multiline_receipt = (
+            duration_header
+            + "\nA1: 按方案 A 推进\nDuration: 5s\nCreated At: 2026-01-01\n"
+        )
+        body_lines = runtime._answer_body_lines(multiline_receipt)
+        self.assertEqual(
+            body_lines,
+            ["A1: 按方案 A 推进", "Duration: 5s", "Created At: 2026-01-01"],
+        )
+        self.assertEqual(
+            runtime._numbered_answers(body_lines),
+            {1: "按方案 A 推进\nDuration: 5s\nCreated At: 2026-01-01"},
+        )
+        session = "c-duration-multiline"
+        target = self.root / f"osc-{session}.log"
+        before = len(send_calls(self.root))
+        result = self.stop(
+            session,
+            "",
+            steps=[
+                {"type": "USER_INPUT", "content": "确认细节"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "请确认。",
+                    "tool_calls": [{"name": "ask_question", **ask_args(1)}],
+                },
+                {
+                    "type": "TOOL_RESPONSE",
+                    "status": "DONE",
+                    "content": multiline_receipt,
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": '已记录。\n<!-- pilot: {"scene": "NONE"} -->',
+                },
+            ],
+            extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(send_calls(self.root)), before)
+        self.assertEqual(target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE)
+
+        # Header-only with Duration still triggers empty_answer; prose before A1
+        # still triggers invalid_answer_receipt (both closed -> OSC_7501_DONE).
+        for label, bad_content, expected_reason in (
+            ("header-only-duration", duration_header + "\n", "empty_answer"),
+            (
+                "prose-before-a1",
+                duration_header + "用户取消了提问\nA1: 选方案 A",
+                "invalid_answer_receipt",
+            ),
+        ):
+            with self.subTest(case=label):
+                session = f"c-duration-{label}"
+                target = self.root / f"osc-{session}.log"
+                before = len(send_calls(self.root))
+                result = self.stop(
+                    session,
+                    "",
+                    steps=[
+                        {"type": "USER_INPUT", "content": "选哪个方案"},
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "content": "需要你确认方案。",
+                            "tool_calls": [{"name": "ask_question", **ask_args(1)}],
+                        },
+                        {
+                            "type": "TOOL_RESPONSE",
+                            "status": "DONE",
+                            "content": bad_content,
+                        },
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "content": suggestion("按方案 A 推进", gate="auto"),
+                        },
+                    ],
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(send_calls(self.root)), before)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE
+                )
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                matched = [
+                    item
+                    for item in events
+                    if item.get("event") == "stop_waiting_ask_question"
+                    and item.get("cid") == session
+                ]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["reason"], expected_reason)
+                self.assertIs(matched[0]["picker_open"], False)
+
     def test_compact_transcript_hydrates_truncated_tool_calls(self) -> None:
         # Failure means a compact transcript hides the question count, so a
         # partial answer is settled as if every question had been answered.
@@ -4948,6 +5128,387 @@ class EngineTest(unittest.TestCase):
         sends = send_calls(self.root)
         self.assertEqual(len(sends), 1)
         self.assertNotIn("--enter", sends[0])
+
+    def test_osc_closed_unsettled_questions_block_pilot_but_emit_done(self) -> None:
+        """Closed-but-unsettled questions block Turn Pilot without locking Orca mail.
+
+        Failure means a cancelled, errored, mismatched, truncated, async, or
+        superseded question poisons the pane with `blocked:kind=question` after
+        the interactive picker has already closed, deadlocking orchestration mail.
+        resident-fact: status: 已关闭但未正向结算的提问仍阻断建议与自动续推
+        （picker_open=false），但发出 `OSC_7501_DONE` 放行编排邮件。
+        """
+        done = {"type": "TOOL_RESPONSE", "status": "DONE"}
+        ask1 = {"name": "ask_question", **ask_args(1)}
+        ask2 = {"name": "ask_question", **ask_args(2)}
+        structured = {"name": "AskUserQuestion", **ask_args(1)}
+        async_call = {"name": "request_user_input_async", **ask_args(1)}
+        final_reply = {
+            "type": "PLANNER_RESPONSE",
+            "content": suggestion("按方案 A 推进", gate="auto"),
+        }
+        cases = (
+            (
+                "prose-cancelled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                    dict(done, content=ANSWER_HEADER + "用户取消了提问"),
+                    final_reply,
+                ],
+                "invalid_answer_receipt",
+            ),
+            (
+                "cancelled-receipt",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [structured]},
+                    dict(
+                        done,
+                        content=ANSWER_HEADER
+                        + '{"cancelled": true, "answers": {"q1": "选方案 A"}}',
+                    ),
+                    final_reply,
+                ],
+                "invalid_answer_receipt",
+            ),
+            (
+                "status-error-terminal",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                    {"type": "TOOL_RESPONSE", "status": "ERROR", "content": "aborted"},
+                ],
+                "status_not_done",
+            ),
+            (
+                "status-cancelled-terminal",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                    {"type": "TOOL_RESPONSE", "status": "CANCELLED", "content": ""},
+                ],
+                "status_not_done",
+            ),
+            (
+                "numbered-count-mismatch",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask2]},
+                    dict(done, content=ANSWER_HEADER + "A1: 选方案 A"),
+                    final_reply,
+                ],
+                "invalid_answer_receipt",
+            ),
+            (
+                "tool-calls-truncated-done",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认。",
+                        "tool_calls": [ask2],
+                        "truncated_fields": ["tool_calls"],
+                    },
+                    dict(done, content=ANSWER_HEADER + "A1: 选方案 A"),
+                    final_reply,
+                ],
+                "tool_calls_truncated",
+            ),
+            (
+                "async-question-no-followup",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "已发送异步提问。", "tool_calls": [async_call]},
+                    dict(done, content=ANSWER_HEADER + "A1: 选方案 A"),
+                ],
+                "async_question",
+            ),
+            (
+                "earlier-missing-response-superseded",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                    final_reply,
+                ],
+                "missing_response",
+            ),
+        )
+        for label, steps, expected_reason in cases:
+            with self.subTest(case=label):
+                session = f"c-osc-closed-{label}"
+                target = self.root / f"osc-closed-{label}.log"
+                before = len(send_calls(self.root))
+                result = self.stop(
+                    session,
+                    "",
+                    steps=steps,
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(send_calls(self.root)), before)
+                self.assertEqual(read_state(self.state, session)["candidates"], [])
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), runtime.OSC_7501_DONE
+                )
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                matched = [
+                    item
+                    for item in events
+                    if item.get("event") == "stop_waiting_ask_question"
+                    and item.get("cid") == session
+                ]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["reason"], expected_reason)
+                self.assertIs(matched[0]["picker_open"], False)
+
+    def test_osc_open_sync_picker_always_holds_mail(self) -> None:
+        """Any physically open synchronous picker on the final planner step holds mail.
+
+        Failure means Orca can press Enter into a live question picker when an
+        earlier question was cancelled, when tool_calls are truncated, when a
+        response is still RUNNING, or on an incomplete transcript or worker turn.
+        resident-fact: status: 最终 PLANNER_RESPONSE 上无终态响应的同步提问
+        （含前序取消、tool_calls 截断、RUNNING、不完整 transcript、worker 回合）
+        必须发出 `OSC_7501_WAITING_QUESTION`。
+        """
+        ask1 = {"name": "ask_question", **ask_args(1)}
+        done_cancelled = {
+            "type": "TOOL_RESPONSE",
+            "status": "DONE",
+            "content": ANSWER_HEADER + "用户取消了提问",
+        }
+        coordinator_cases = (
+            (
+                "missing-response",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                ],
+                "missing_response",
+            ),
+            (
+                "status-running",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "请确认。", "tool_calls": [ask1]},
+                    {"type": "TOOL_RESPONSE", "status": "RUNNING", "content": ""},
+                ],
+                "status_not_done",
+            ),
+            (
+                "earlier-cancelled-then-open-picker",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {"type": "PLANNER_RESPONSE", "content": "第一次提问。", "tool_calls": [ask1]},
+                    done_cancelled,
+                    {"type": "PLANNER_RESPONSE", "content": "再次提问。", "tool_calls": [ask1]},
+                ],
+                "invalid_answer_receipt",
+            ),
+            (
+                "truncated-tool-calls-open-picker",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认。",
+                        "tool_calls": [ask1],
+                        "truncated_fields": ["tool_calls"],
+                    },
+                ],
+                "tool_calls_truncated",
+            ),
+        )
+        for label, steps, expected_reason in coordinator_cases:
+            with self.subTest(case=label):
+                session = f"c-osc-open-{label}"
+                target = self.root / f"osc-open-{label}.log"
+                before = len(send_calls(self.root))
+                result = self.stop(
+                    session,
+                    "",
+                    steps=steps,
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(send_calls(self.root)), before)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"),
+                    runtime.OSC_7501_WAITING_QUESTION,
+                )
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                matched = [
+                    item
+                    for item in events
+                    if item.get("event") == "stop_waiting_ask_question"
+                    and item.get("cid") == session
+                ]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["reason"], expected_reason)
+                self.assertIs(matched[0]["picker_open"], True)
+
+        # Incomplete transcript with an open synchronous picker still holds mail.
+        incomplete_target = self.root / "osc-open-incomplete.log"
+        incomplete_transcript = self.root / "transcript-open-incomplete.jsonl"
+        incomplete_transcript.write_text(
+            "{corrupt-json}\n"
+            + json.dumps({"type": "USER_INPUT", "content": "选哪个方案"}, ensure_ascii=False)
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "请确认。",
+                    "tool_calls": [ask1],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        incomplete_result = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "Stop",
+            stdin=payload(
+                "c-osc-open-incomplete",
+                transcriptPath=str(incomplete_transcript),
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+                workspacePaths=[str(self.workspace)],
+            ),
+            extra_env={"THE_PILOT_OSC_TARGET": str(incomplete_target)},
+        )
+        self.assertEqual(incomplete_result.returncode, 0, incomplete_result.stderr)
+        self.assertEqual(
+            incomplete_target.read_text(encoding="utf-8"),
+            runtime.OSC_7501_WAITING_QUESTION,
+        )
+
+        # Incomplete transcript whose ask_question already reached a terminal
+        # response emits done instead of holding orchestration mail.
+        incomplete_closed_target = self.root / "osc-closed-incomplete.log"
+        incomplete_closed_transcript = self.root / "transcript-closed-incomplete.jsonl"
+        incomplete_closed_transcript.write_text(
+            "{corrupt-json}\n"
+            + json.dumps({"type": "USER_INPUT", "content": "选哪个方案"}, ensure_ascii=False)
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "请确认。",
+                    "tool_calls": [ask1],
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            + json.dumps(done_cancelled, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        incomplete_closed_result = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "Stop",
+            stdin=payload(
+                "c-osc-closed-incomplete",
+                transcriptPath=str(incomplete_closed_transcript),
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+                workspacePaths=[str(self.workspace)],
+            ),
+            extra_env={"THE_PILOT_OSC_TARGET": str(incomplete_closed_target)},
+        )
+        self.assertEqual(
+            incomplete_closed_result.returncode, 0, incomplete_closed_result.stderr
+        )
+        self.assertEqual(
+            incomplete_closed_target.read_text(encoding="utf-8"),
+            runtime.OSC_7501_DONE,
+        )
+
+        # Dispatched worker with an open synchronous picker holds mail, while
+        # a worker whose question already completed or moved on emits done.
+        worker_prompt = (
+            "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
+            "Task ID: task_q123456\n"
+            "Dispatch ID: ctx_q654321\n\n"
+            "Execute the worker task."
+        )
+        duration_answer = (
+            "Created At: 2026-12-06T00:20:44+08:00\n"
+            "Completed At: 2026-12-06T00:26:57+08:00\n"
+            "Duration: 6m13s\n"
+            "A1: 选方案 A"
+        )
+        worker_cases = (
+            (
+                "worker-open-missing",
+                [
+                    {"type": "USER_INPUT", "content": worker_prompt},
+                    {"type": "PLANNER_RESPONSE", "content": "Need confirmation.", "tool_calls": [ask1]},
+                ],
+                runtime.OSC_7501_WAITING_QUESTION,
+            ),
+            (
+                "worker-open-running",
+                [
+                    {"type": "USER_INPUT", "content": worker_prompt},
+                    {"type": "PLANNER_RESPONSE", "content": "Need confirmation.", "tool_calls": [ask1]},
+                    {"type": "TOOL_RESPONSE", "status": "RUNNING", "content": ""},
+                ],
+                runtime.OSC_7501_WAITING_QUESTION,
+            ),
+            (
+                "worker-answered-duration",
+                [
+                    {"type": "USER_INPUT", "content": worker_prompt},
+                    {"type": "PLANNER_RESPONSE", "content": "Need confirmation.", "tool_calls": [ask1]},
+                    {"type": "TOOL_RESPONSE", "status": "DONE", "content": duration_answer},
+                    {"type": "PLANNER_RESPONSE", "content": "Worker finished."},
+                ],
+                runtime.OSC_7501_DONE,
+            ),
+            (
+                "worker-cancelled-then-finished",
+                [
+                    {"type": "USER_INPUT", "content": worker_prompt},
+                    {"type": "PLANNER_RESPONSE", "content": "Need confirmation.", "tool_calls": [ask1]},
+                    done_cancelled,
+                    {"type": "PLANNER_RESPONSE", "content": "Worker moved on."},
+                ],
+                runtime.OSC_7501_DONE,
+            ),
+        )
+        for label, steps, expected_osc in worker_cases:
+            with self.subTest(case=label):
+                target = self.root / f"osc-{label}.log"
+                result = self.stop(
+                    f"c-{label}",
+                    "",
+                    steps=steps,
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), expected_osc)
 
     def test_osc_stop_holds_mail_when_delivery_is_ambiguous(self) -> None:
         """An unknown send receipt never claims idle, and a rejection does.
