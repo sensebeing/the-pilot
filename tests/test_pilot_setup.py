@@ -18,6 +18,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -1006,14 +1007,53 @@ class CompilerTest(unittest.TestCase):
                 self.assertIn("未托管的场景标记", str(caught.exception))
 
     def test_hooks_merge_preserves_other_groups_and_strip_removes_only_ours(self) -> None:
+        """Compiler emits 5 events with anchored picker matchers and preserves external groups.
+
+        Failure means interactive picker hooks drift out of hooks.json, match
+        non-picker async tools such as request_user_input_async, or clobber
+        coexisting hook groups like orca-status.
+        """
         existing = {"orca-status": {"Stop": [{"type": "command", "command": "true"}]}}
         merged = profile_compiler.merge_hooks_json(existing, "/tmp/engine/runtime.py")
         self.assertEqual(merged["orca-status"], existing["orca-status"])
         group = merged["the-pilot"]
-        self.assertEqual(group["PreInvocation"][0]["timeout"], 10)
-        self.assertIn("/tmp/engine/runtime.py", group["PreInvocation"][0]["command"])
-        self.assertIn("--event PreInvocation", group["PreInvocation"][0]["command"])
-        self.assertIn("--event Stop", group["Stop"][0]["command"])
+        self.assertEqual(
+            set(group),
+            {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"},
+        )
+        self.assertEqual(
+            runtime.INTERACTIVE_PICKER_TOOLS,
+            frozenset(
+                {
+                    "ask_question",
+                    "AskUserQuestion",
+                    "request_user_input",
+                    "ask_permission",
+                    "ask_custom_permission",
+                }
+            ),
+        )
+        self.assertEqual(
+            runtime.INTERACTIVE_PICKER_HOOK_MATCHER,
+            "^(AskUserQuestion|ask_custom_permission|ask_permission|ask_question|request_user_input)$",
+        )
+        for tool in runtime.INTERACTIVE_PICKER_TOOLS:
+            self.assertIsNotNone(re.search(runtime.INTERACTIVE_PICKER_HOOK_MATCHER, tool))
+        for non_picker in ("request_user_input_async", "run_command", "ask_question_v2", "my_ask_question"):
+            self.assertIsNone(re.search(runtime.INTERACTIVE_PICKER_HOOK_MATCHER, non_picker))
+        for event in ("SessionStart", "PreInvocation", "Stop"):
+            self.assertEqual(group[event][0]["timeout"], 10)
+            self.assertIn("/tmp/engine/runtime.py", group[event][0]["command"])
+            self.assertIn(f"--event {event}", group[event][0]["command"])
+        for event in ("PreToolUse", "PostToolUse"):
+            self.assertEqual(len(group[event]), 1)
+            entry = group[event][0]
+            self.assertEqual(entry["matcher"], runtime.INTERACTIVE_PICKER_HOOK_MATCHER)
+            self.assertEqual(len(entry["hooks"]), 1)
+            self.assertEqual(entry["hooks"][0]["type"], "command")
+            self.assertEqual(entry["hooks"][0]["timeout"], 10)
+            self.assertIn("/tmp/engine/runtime.py", entry["hooks"][0]["command"])
+            self.assertIn(f"--event {event}", entry["hooks"][0]["command"])
         stripped = profile_compiler.strip_hooks_json(merged)
         self.assertEqual(stripped, existing)
 
@@ -1144,11 +1184,19 @@ class CompilerTest(unittest.TestCase):
     def test_hook_command_shell_quotes_engine_path(self) -> None:
         engine = '/tmp/engine $(touch nope) "quoted"/runtime.py'
         merged = profile_compiler.merge_hooks_json({}, engine)
-        command = merged["the-pilot"]["PreInvocation"][0]["command"]
-        parts = shlex.split(command)
-        self.assertEqual(parts[0], "python3")
-        self.assertEqual(Path(parts[1]), Path(engine).expanduser().resolve())
-        self.assertIn("--event PreInvocation", command)
+        expected_path = Path(engine).expanduser().resolve()
+        for event in ("SessionStart", "PreInvocation", "Stop"):
+            command = merged["the-pilot"][event][0]["command"]
+            parts = shlex.split(command)
+            self.assertEqual(parts[0], "python3")
+            self.assertEqual(Path(parts[1]), expected_path)
+            self.assertIn(f"--event {event}", command)
+        for event in ("PreToolUse", "PostToolUse"):
+            command = merged["the-pilot"][event][0]["hooks"][0]["command"]
+            parts = shlex.split(command)
+            self.assertEqual(parts[0], "python3")
+            self.assertEqual(Path(parts[1]), expected_path)
+            self.assertIn(f"--event {event}", command)
 
 
 class SetupTest(unittest.TestCase):
@@ -1725,6 +1773,61 @@ class SetupTest(unittest.TestCase):
         self.assertFalse((fresh / ENGINE_REL).exists())
         self.assertFalse((fresh / PROFILE_REL).exists())
         self.assertFalse((fresh / CONFIG_REL).exists())
+
+    def test_status_detects_legacy_three_event_hooks_and_upgrade_migrates_cleanly(self) -> None:
+        """Legacy 3-event hooks.json is reported as drift and upgraded to 5 events without data loss.
+
+        Failure means existing installations stay without PreToolUse/PostToolUse
+        interactive-picker guards after upgrade, or upgrading disturbs
+        profile.json preferences or coexisting hook groups like orca-status.
+        """
+        self.seed_user_files()
+        apply_profile(self.root, self.gemini, "--preset", "recommended", "--mode", "confirm")
+        hooks_path = self.gemini / HOOKS_REL
+        engine_path = (self.gemini / ENGINE_REL).resolve()
+        quoted = shlex.quote(str(engine_path))
+        legacy_hooks = {
+            "orca-status": {"Stop": [{"type": "command", "command": "true"}]},
+            "the-pilot": {
+                event: [
+                    {
+                        "type": "command",
+                        "command": f"python3 {quoted} hook --event {event}",
+                        "timeout": 10,
+                    }
+                ]
+                for event in ("SessionStart", "PreInvocation", "Stop")
+            },
+        }
+        write_json(hooks_path, legacy_hooks)
+
+        drifted = run_setup(self.root, self.gemini, "status")
+        self.assertEqual(drifted.returncode, 0, drifted.stderr)
+        drifted_report = json.loads(drifted.stdout)
+        self.assertFalse(drifted_report["hooks"]["up_to_date"])
+        self.assertTrue(
+            any("hooks.json" in item and "the-pilot" in item for item in drifted_report["drift"]),
+            drifted_report["drift"],
+        )
+
+        apply_profile(self.root, self.gemini, "--upgrade")
+        upgraded = run_setup(self.root, self.gemini, "status")
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        upgraded_report = json.loads(upgraded.stdout)
+        self.assertTrue(upgraded_report["hooks"]["up_to_date"])
+        self.assertEqual(upgraded_report["drift"], [])
+        self.assertEqual(read_json(self.gemini / PROFILE_REL)["pilot"]["mode"], "confirm")
+        hooks = read_json(hooks_path)
+        self.assertEqual(hooks["orca-status"], legacy_hooks["orca-status"])
+        self.assertEqual(
+            set(hooks["the-pilot"]),
+            {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"},
+        )
+        for event in ("PreToolUse", "PostToolUse"):
+            self.assertEqual(
+                hooks["the-pilot"][event][0]["matcher"],
+                runtime.INTERACTIVE_PICKER_HOOK_MATCHER,
+            )
 
 
 class EngineTest(unittest.TestCase):
@@ -6501,6 +6604,338 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(report["mode"], "gate")
         self.assertEqual(len(report["scenes"]), 4)
         self.assertTrue(report["hooks_group"])
+
+    def test_picker_tool_hooks_emit_osc_7501_without_state_or_stdout_leak(self) -> None:
+        """Interactive picker tool hooks emit symmetric OSC 7501 frames with neutral stdout and zero state.
+
+        Failure means opening an interactive picker leaves Orca seeing working
+        (allowing mid-turn mail to hit Option #1), closing it leaves Orca stuck
+        blocked, non-picker tools spuriously flip status, or PreToolUse stdout
+        triggers agy unrecognized-decision warnings or overrides approval hooks.
+        resident-fact: status: 5 个同步交互弹窗工具在 PreToolUse 写 blocked:question 且零字节 stdout，PostToolUse 写 working 且输出 {}，非弹窗工具与缺失工具名零 OSC 写入且不落盘会话状态。
+        """
+        for tool in sorted(runtime.INTERACTIVE_PICKER_TOOLS):
+            with self.subTest(phase="PreToolUse", tool=tool):
+                target = self.root / f"osc-pre-{tool}.log"
+                cid = f"c-picker-pre-{tool}"
+                result = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "PreToolUse",
+                    stdin=payload(cid, toolCall={"name": tool, "arguments": "{}"}),
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"),
+                    runtime.OSC_7501_WAITING_QUESTION,
+                )
+                self.assertFalse((self.state / f"{cid}.json").exists())
+
+            for case_label, extra_fields in (
+                ("normal", {"result": "A1: Option 1"}),
+                ("cancelled", {"error": "cancelled"}),
+            ):
+                with self.subTest(phase="PostToolUse", tool=tool, case=case_label):
+                    target = self.root / f"osc-post-{tool}-{case_label}.log"
+                    cid = f"c-picker-post-{tool}-{case_label}"
+                    result = run_engine(
+                        self.root,
+                        self.gemini,
+                        self.state,
+                        "hook",
+                        "--event",
+                        "PostToolUse",
+                        stdin=payload(
+                            cid,
+                            toolCall={"name": tool, "arguments": "{}"},
+                            **extra_fields,
+                        ),
+                        extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "{}\n")
+                    self.assertEqual(
+                        target.read_text(encoding="utf-8"),
+                        runtime.OSC_7501_WORKING,
+                    )
+                    self.assertFalse((self.state / f"{cid}.json").exists())
+
+        # Flat toolName / tool_name fallbacks also work when toolCall is absent.
+        for field in ("toolName", "tool_name"):
+            with self.subTest(fallback=field):
+                target = self.root / f"osc-fallback-{field}.log"
+                result = run_engine(
+                    self.root,
+                    self.gemini,
+                    self.state,
+                    "hook",
+                    "--event",
+                    "PreToolUse",
+                    stdin=payload(f"c-fallback-{field}", **{field: " ask_question "}),
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"),
+                    runtime.OSC_7501_WAITING_QUESTION,
+                )
+
+        # Non-picker tools and missing/empty toolCall emit zero OSC bytes.
+        non_picker_payloads = (
+            ("run_command", {"toolCall": {"name": "run_command"}}),
+            ("request_user_input_async", {"toolCall": {"name": "request_user_input_async"}}),
+            ("missing_toolCall", {}),
+            ("empty_toolCall", {"toolCall": {}}),
+            ("empty_name", {"toolCall": {"name": "   "}}),
+            ("non_dict_toolCall", {"toolCall": "ask_question"}),
+        )
+        for label, fields in non_picker_payloads:
+            for event, expected_stdout in (("PreToolUse", ""), ("PostToolUse", "{}\n")):
+                with self.subTest(non_picker=label, event=event):
+                    target = self.root / f"osc-noop-{label}-{event}.log"
+                    result = run_engine(
+                        self.root,
+                        self.gemini,
+                        self.state,
+                        "hook",
+                        "--event",
+                        event,
+                        stdin=payload(f"c-noop-{label}-{event}", **fields),
+                        extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected_stdout)
+                    self.assertFalse(target.exists())
+
+    def test_picker_tool_hooks_full_turn_sequence_and_happens_before_order(self) -> None:
+        """Full turn emits WORKING -> WAITING_QUESTION -> WORKING -> DONE with strict happens-before ordering.
+
+        Failure means Orca can observe a race window where the picker renders
+        before blocked:kind=question is written, or tool hooks acquire locks or
+        re-exec the engine on the hot path.
+        resident-fact: status: 回合内 OSC 序列严格为 WORKING+WAITING_QUESTION+WORKING+DONE，且弹窗 Hook 先写 OSC 再刷新 stdout、零锁零 sync。
+        """
+        target = self.root / "osc-full-turn.log"
+        env = {"THE_PILOT_OSC_TARGET": str(target)}
+        cid = "c-picker-full-turn"
+
+        pre_res = self.pre(cid, "继续排查", extra_env=env)
+        self.assertEqual(pre_res.returncode, 0, pre_res.stderr)
+
+        pre_tool = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PreToolUse",
+            stdin=payload(cid, toolCall={"name": "ask_question"}),
+            extra_env=env,
+        )
+        self.assertEqual(pre_tool.returncode, 0, pre_tool.stderr)
+        self.assertEqual(pre_tool.stdout, "")
+
+        post_tool = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PostToolUse",
+            stdin=payload(cid, toolCall={"name": "ask_question"}, result="A1: Option 1"),
+            extra_env=env,
+        )
+        self.assertEqual(post_tool.returncode, 0, post_tool.stderr)
+        self.assertEqual(post_tool.stdout, "{}\n")
+
+        stop_res = self.stop(cid, "已收束。\n<!-- pilot: scene=NONE -->", extra_env=env)
+        self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+
+        self.assertEqual(
+            target.read_text(encoding="utf-8"),
+            runtime.OSC_7501_WORKING
+            + runtime.OSC_7501_WAITING_QUESTION
+            + runtime.OSC_7501_WORKING
+            + runtime.OSC_7501_DONE,
+        )
+
+        # Verify in-process happens-before ordering and zero lock/state/sync calls.
+        for event, expected_frame, expected_order in (
+            (
+                "PreToolUse",
+                runtime.OSC_7501_WAITING_QUESTION,
+                [("osc", runtime.OSC_7501_WAITING_QUESTION)],
+            ),
+            (
+                "PostToolUse",
+                runtime.OSC_7501_WORKING,
+                [
+                    ("osc", runtime.OSC_7501_WORKING),
+                    ("stdout", "{}"),
+                    ("stdout", "\n"),
+                    ("flush", ""),
+                ],
+            ),
+        ):
+            with self.subTest(order_event=event):
+                events: list[tuple[str, str]] = []
+
+                class SpyStdout(io.StringIO):
+                    def write(self, text: str) -> int:
+                        if text:
+                            events.append(("stdout", text))
+                        return super().write(text)
+
+                    def flush(self) -> None:
+                        events.append(("flush", ""))
+                        super().flush()
+
+                def spy_emit(frame: str, *, boot: bool = False) -> bool:
+                    self.assertEqual(frame, expected_frame)
+                    self.assertFalse(boot)
+                    events.append(("osc", frame))
+                    return True
+
+                spy_out = SpyStdout()
+                stdin_data = json.dumps({"toolCall": {"name": "ask_question"}})
+                with mock.patch.dict(os.environ, {"AGY_CLI_OSC7501": "off"}), mock.patch.object(
+                    sys, "stdin", io.StringIO(stdin_data)
+                ), mock.patch.object(sys, "stdout", spy_out), mock.patch.object(
+                    runtime, "emit_osc_7501", side_effect=spy_emit
+                ), mock.patch.object(
+                    runtime, "_sync_and_maybe_reexec"
+                ) as sync_mock, mock.patch.object(
+                    runtime, "request_background_update"
+                ) as bg_mock, mock.patch.object(
+                    runtime, "_file_lock"
+                ) as lock_mock, mock.patch.object(
+                    runtime, "load_state"
+                ) as load_mock, mock.patch.object(
+                    runtime, "save_state"
+                ) as save_mock:
+                    code = runtime.run_hook(event)
+                self.assertEqual(code, 0)
+                self.assertEqual(events, expected_order)
+                self.assertEqual(
+                    spy_out.getvalue(), "" if event == "PreToolUse" else "{}\n"
+                )
+                sync_mock.assert_not_called()
+                bg_mock.assert_not_called()
+                lock_mock.assert_not_called()
+                load_mock.assert_not_called()
+                save_mock.assert_not_called()
+
+    def test_picker_tool_hooks_guard_dispatched_workers_and_yield_to_native_osc(self) -> None:
+        """Dispatched workers get the same picker guard, while AGY_CLI_OSC7501=on yields PTY writes.
+
+        Failure means dispatched workers can suffer mid-turn mail misfires on
+        permission/question pickers, or the-pilot races with agy's native OSC
+        7501 emitter when AGY_CLI_OSC7501=on.
+        resident-fact: status: Orca 子会话与主会话同等享受弹窗 OSC 守卫；AGY_CLI_OSC7501=on 时 PreToolUse、PostToolUse 与 announce-boot 均让渡 PTY 写入且返回 0。
+        """
+        worker_prompt = (
+            "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
+            "Your task ID is: task_picker_1\n"
+            "Dispatch ID: ctx_picker_1\n"
+        )
+        worker_transcript = write_transcript(
+            self.root,
+            "worker-picker.jsonl",
+            [{"type": "USER_INPUT", "content": worker_prompt}],
+        )
+        worker_target = self.root / "osc-worker-picker.log"
+        worker_env = {
+            "THE_PILOT_OSC_TARGET": str(worker_target),
+            "ORCA_TASK_ID": "task_picker_1",
+            "ORCA_DISPATCH_ID": "ctx_picker_1",
+        }
+        worker_pre = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PreToolUse",
+            stdin=payload(
+                "c-worker-picker",
+                transcriptPath=str(worker_transcript),
+                toolCall={"name": "ask_permission"},
+            ),
+            extra_env=worker_env,
+        )
+        self.assertEqual(worker_pre.returncode, 0, worker_pre.stderr)
+        self.assertEqual(worker_pre.stdout, "")
+
+        worker_post = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PostToolUse",
+            stdin=payload(
+                "c-worker-picker",
+                transcriptPath=str(worker_transcript),
+                toolCall={"name": "ask_permission"},
+            ),
+            extra_env=worker_env,
+        )
+        self.assertEqual(worker_post.returncode, 0, worker_post.stderr)
+        self.assertEqual(worker_post.stdout, "{}\n")
+        self.assertEqual(
+            worker_target.read_text(encoding="utf-8"),
+            runtime.OSC_7501_WAITING_QUESTION + runtime.OSC_7501_WORKING,
+        )
+
+        # AGY_CLI_OSC7501=on yields PTY OSC writes for PreToolUse, PostToolUse, and announce-boot.
+        native_target = self.root / "osc-native-on.log"
+        native_env = {
+            "AGY_CLI_OSC7501": "on",
+            "THE_PILOT_OSC_TARGET": str(native_target),
+        }
+        native_pre = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PreToolUse",
+            stdin=payload("c-native-pre", toolCall={"name": "ask_question"}),
+            extra_env=native_env,
+        )
+        self.assertEqual(native_pre.returncode, 0, native_pre.stderr)
+        self.assertEqual(native_pre.stdout, "")
+
+        native_post = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--event",
+            "PostToolUse",
+            stdin=payload("c-native-post", toolCall={"name": "ask_question"}),
+            extra_env=native_env,
+        )
+        self.assertEqual(native_post.returncode, 0, native_post.stderr)
+        self.assertEqual(native_post.stdout, "{}\n")
+
+        native_boot = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "announce-boot",
+            "--",
+            "-c",
+            extra_env=native_env,
+        )
+        self.assertEqual(native_boot.returncode, 0, native_boot.stderr)
+        self.assertFalse(native_target.exists())
 
 
 class OscTargetResolutionTest(unittest.TestCase):

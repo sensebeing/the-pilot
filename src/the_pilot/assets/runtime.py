@@ -147,6 +147,12 @@ SYNC_ASK_QUESTION_TOOLS = frozenset(
 )
 ASYNC_ASK_QUESTION_TOOLS = frozenset({"request_user_input_async"})
 ASK_QUESTION_TOOLS = SYNC_ASK_QUESTION_TOOLS | ASYNC_ASK_QUESTION_TOOLS
+INTERACTIVE_PICKER_TOOLS = SYNC_ASK_QUESTION_TOOLS | frozenset(
+    {"ask_permission", "ask_custom_permission"}
+)
+INTERACTIVE_PICKER_HOOK_MATCHER = (
+    "^(" + "|".join(sorted(INTERACTIVE_PICKER_TOOLS)) + ")$"
+)
 TOOL_RESPONSE_STEP_TYPES = frozenset({"GENERIC", "TOOL_RESPONSE"})
 RESPONSE_METADATA_HEADERS = frozenset({"created at", "completed at", "duration"})
 TERMINAL_TOOL_RESPONSE_STATUSES = frozenset(
@@ -2699,9 +2705,42 @@ def classify_agy_boot_args(args: Sequence[str]) -> str | None:
     return OSC_7501_DONE if has_resume else None
 
 
+def _native_osc_7501_enabled() -> bool:
+    return os.environ.get("AGY_CLI_OSC7501", "").strip().lower() == "on"
+
+
+def _extract_hook_tool_name(payload: Mapping[str, Any]) -> str:
+    """Read the invoked tool name deterministically from a tool hook payload."""
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        name = tool_call.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    for key in ("toolName", "tool_name"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _handle_picker_tool_hook(event: str, payload: Mapping[str, Any]) -> int:
+    """Guard synchronous interactive pickers with stateless OSC 7501 transitions."""
+    tool_name = _extract_hook_tool_name(payload)
+    if tool_name in INTERACTIVE_PICKER_TOOLS and not _native_osc_7501_enabled():
+        frame = (
+            OSC_7501_WAITING_QUESTION
+            if event == "PreToolUse"
+            else OSC_7501_WORKING
+        )
+        emit_osc_7501(frame)
+    if event == "PostToolUse":
+        print("{}", flush=True)
+    return 0
+
+
 def command_announce_boot(agy_args: Sequence[str]) -> int:
     """Announce a prospective interactive launch without holding up agy."""
-    if os.environ.get("AGY_CLI_OSC7501", "").strip().lower() == "on":
+    if _native_osc_7501_enabled():
         return 0
     try:
         frame = classify_agy_boot_args(agy_args)
@@ -4063,6 +4102,8 @@ def run_hook(event: str) -> int:
             emit_osc_7501(OSC_7501_WORKING if initial_input else OSC_7501_DONE)
             print("{}", flush=True)
             return 0
+        if event in ("PreToolUse", "PostToolUse"):
+            return _handle_picker_tool_hook(event, payload)
         if event == "PreInvocation":
             result = handle_pre_invocation(payload)
             osc_frame = OSC_7501_WORKING
@@ -4152,7 +4193,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode = subparsers.add_parser("mode", help="切换或查看 Pilot 模式")
     mode.add_argument("target", nargs="?", default="status", choices=(*MODES, "status"))
     hook = subparsers.add_parser("hook", help="运行 Antigravity 生命周期 Hook")
-    hook.add_argument("--event", required=True, choices=("SessionStart", "PreInvocation", "Stop"))
+    hook.add_argument(
+        "--event",
+        required=True,
+        choices=("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"),
+    )
     status = subparsers.add_parser("status", help="查看模式、场景与 Hook 状态")
     status.add_argument("--json", action="store_true")
     subparsers.add_parser("sync", help="按 scenes/*.md 刷新 GEMINI.md 场景段")

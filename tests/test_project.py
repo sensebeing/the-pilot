@@ -18,6 +18,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 from the_pilot import __version__
+from the_pilot.assets.runtime import INTERACTIVE_PICKER_HOOK_MATCHER
 from the_pilot.compiler import compile_bundle, merge_hooks_json, split_frontmatter
 from the_pilot.defaults import DEFAULT_SPECS, PIPELINE_STAGE_CONTRACTS, SCENE_ORDER, SCENES_BEGIN
 from the_pilot.distill import distill_chat_history
@@ -350,11 +351,24 @@ class ProjectTest(unittest.TestCase):
                     self.assertTrue(bundle.gemini_block.endswith("\n"))
                     hooks = merge_hooks_json({"other": {"hooks": []}}, "/pilot/runtime.py")
                     self.assertEqual(hooks["other"], {"hooks": []})
+                    self.assertEqual(
+                        set(hooks["the-pilot"]),
+                        {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"},
+                    )
                     for event in ("SessionStart", "PreInvocation", "Stop"):
                         self.assertEqual(hooks["the-pilot"][event], [{
                             "type": "command",
                             "command": f"python3 /pilot/runtime.py hook --event {event}",
                             "timeout": 10,
+                        }])
+                    for event in ("PreToolUse", "PostToolUse"):
+                        self.assertEqual(hooks["the-pilot"][event], [{
+                            "matcher": INTERACTIVE_PICKER_HOOK_MATCHER,
+                            "hooks": [{
+                                "type": "command",
+                                "command": f"python3 /pilot/runtime.py hook --event {event}",
+                                "timeout": 10,
+                            }],
                         }])
         original = copy.deepcopy(self.project)
         def compile_for(project):
