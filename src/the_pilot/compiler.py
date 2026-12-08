@@ -9,6 +9,7 @@ from typing import Any
 
 from .assets.runtime import (
     AGENT_LABELS,
+    INTERACTIVE_PICKER_HOOK_MATCHER,
     entry_comma_command,
     format_agent_order,
     format_worker_executor_clause,
@@ -479,15 +480,30 @@ def merge_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[str, An
     """
     registry = _copy_mapping(existing, "hooks registry") if existing else {}
     quoted_engine = shlex.quote(str(Path(engine_path).expanduser().resolve()))
-    commands = {
-        event: [
+
+    def hook_command(event: str) -> dict[str, Any]:
+        return {
+            "type": "command",
+            "command": f"python3 {quoted_engine} hook --event {event}",
+            "timeout": 10,
+        }
+
+    commands: dict[str, list[dict[str, Any]]] = {
+        "SessionStart": [hook_command("SessionStart")],
+        "PreInvocation": [hook_command("PreInvocation")],
+        "PreToolUse": [
             {
-                "type": "command",
-                "command": f"python3 {quoted_engine} hook --event {event}",
-                "timeout": 10,
+                "matcher": INTERACTIVE_PICKER_HOOK_MATCHER,
+                "hooks": [hook_command("PreToolUse")],
             }
-        ]
-        for event in ("SessionStart", "PreInvocation", "Stop")
+        ],
+        "PostToolUse": [
+            {
+                "matcher": INTERACTIVE_PICKER_HOOK_MATCHER,
+                "hooks": [hook_command("PostToolUse")],
+            }
+        ],
+        "Stop": [hook_command("Stop")],
     }
     registry.pop(LEGACY_HOOK_GROUP, None)
     registry[HOOK_GROUP] = commands
