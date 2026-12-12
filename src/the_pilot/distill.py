@@ -60,6 +60,7 @@ MACHINE_PREFIXES = (
     "<environment_context>",
     "<permissions instructions>",
     "# AGENTS.md instructions",
+    "<send_user_message_question_reply>",
     "<task-notification>",
     "<skill>",
     "<local-command-caveat>",
@@ -654,7 +655,7 @@ def _parse_codex_session_file(
         stats["truncated_files"] += 1
     session_turn_idx = 0
     pending_tag: dict[str, Any] | None = None
-    last_user_mirror: tuple[str, str] | None = None
+    last_user_mirrors: tuple[set[str], str] | None = None
     records: list[dict[str, Any]] = []
 
     for line in lines:
@@ -663,35 +664,53 @@ def _parse_codex_session_file(
         if not isinstance(payload, dict):
             continue
         if item_type == "response_item" and payload.get("role") == "assistant":
-            last_user_mirror = None
+            last_user_mirrors = None
             assistant_text = _extract_codex_text_blocks(payload.get("content"))
             if assistant_text:
                 pending_tag = _extract_pilot_tag(assistant_text)
             continue
         if item_type == "event_msg" and payload.get("type") == "agent_message":
-            last_user_mirror = None
+            last_user_mirrors = None
             msg_text = str(payload.get("message") or "").strip()
             if msg_text:
                 pending_tag = _extract_pilot_tag(msg_text)
             continue
-
-        is_event_user = item_type == "event_msg" and payload.get("type") == "user_message"
-        is_resp_user = item_type == "response_item" and payload.get("role") == "user"
-        if not (is_event_user or is_resp_user):
-            continue
-
-        kind = "event" if is_event_user else "response"
-        text = (
-            str(payload.get("message") or "").strip()
-            if is_event_user
-            else _extract_codex_text_blocks(payload.get("content"))
-        )
+        if item_type == "event_msg" and payload.get("type") == "item_completed":
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                continue
+            completed_type = item.get("type")
+            if completed_type == "AgentMessage":
+                last_user_mirrors = None
+                agent_text = _extract_codex_text_blocks(item.get("content"))
+                if not agent_text and isinstance(item.get("text"), str):
+                    agent_text = item["text"].strip()
+                if agent_text:
+                    pending_tag = _extract_pilot_tag(agent_text)
+                continue
+            if completed_type != "UserMessage":
+                continue
+            kind = "item_completed"
+            text = _extract_codex_text_blocks(item.get("content"))
+            if not text and isinstance(item.get("text"), str):
+                text = item["text"].strip()
+        else:
+            is_event_user = item_type == "event_msg" and payload.get("type") == "user_message"
+            is_resp_user = item_type == "response_item" and payload.get("role") == "user"
+            if not (is_event_user or is_resp_user):
+                continue
+            kind = "event_user" if is_event_user else "response"
+            text = (
+                str(payload.get("message") or "").strip()
+                if is_event_user
+                else _extract_codex_text_blocks(payload.get("content"))
+            )
         if not text:
             continue
-        if last_user_mirror is not None and last_user_mirror[0] != kind and last_user_mirror[1] == text:
-            last_user_mirror = None
+        if last_user_mirrors is not None and last_user_mirrors[1] == text and kind not in last_user_mirrors[0]:
+            last_user_mirrors[0].add(kind)
             continue
-        last_user_mirror = (kind, text)
+        last_user_mirrors = ({kind}, text)
 
         if _is_machine_message(text):
             stats["filtered_machine_messages"] += 1
@@ -928,7 +947,10 @@ def _extract_codex_text_blocks(content: Any) -> str:
     all_parts: list[str] = []
     human_parts: list[str] = []
     for block in content:
-        if not isinstance(block, dict) or block.get("type") not in ("input_text", "output_text", "text"):
+        if (
+            not isinstance(block, dict)
+            or str(block.get("type") or "").lower() not in ("input_text", "output_text", "text")
+        ):
             continue
         text = str(block.get("text") or "").strip()
         if not text:

@@ -10177,6 +10177,419 @@ class CodexHostRuntimeTest(unittest.TestCase):
         reexec_argv = json.loads(argv_log.read_text(encoding="utf-8"))
         self.assertEqual(reexec_argv, ["hook", "--event", "UserPromptSubmit", "--host", "codex"])
 
+    def test_distill_codex_item_completed_text_blocks_dedup_and_noise_filtering(self) -> None:
+        # Failure means distill misses modern codex-cli item_completed UserMessage /
+        # AgentMessage records (including capitalized "Text" blocks), double-counts
+        # mirrored response_item user messages, or lets Codex bootstrap/reply noise
+        # pollute manual prompt patterns.
+        home = self.root / "codex-distill-home"
+        codex_uuid = "019a2f7b-4c5d-7e8f-9a0b-1c2d3e4f5a6b"
+        rollout_path = (
+            home
+            / ".codex/sessions/2026/12/12"
+            / f"rollout-2026-12-12T10-00-00-{codex_uuid}.jsonl"
+        )
+        rollout_path.parent.mkdir(parents=True, exist_ok=True)
+        now = 1_797_069_600.0
+        ts = "2026-12-12T10:00:00Z"
+        records = [
+            {
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /repo/demo"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "<environment_context>\n<cwd>/repo/demo</cwd>\n</environment_context>"}],
+                },
+            },
+            # Turn 1 mirrored across response_item, user_message, and item_completed(UserMessage): count once.
+            {
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "排查登录超时问题"}],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {"type": "user_message", "message": "排查登录超时问题"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [{"type": "Text", "text": "排查登录超时问题"}],
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "AgentMessage",
+                        "content": [
+                            {
+                                "type": "Text",
+                                "text": (
+                                    "已定位根因。\n"
+                                    '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "按根因产出方案"} -->'
+                                ),
+                            }
+                        ],
+                    },
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "<send_user_message_question_reply>{\"answers\":{}}</send_user_message_question_reply>",
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "AgentMessage",
+                        "content": [
+                            {
+                                "type": "Text",
+                                "text": (
+                                    "已完成修复。\n"
+                                    '<!-- pilot: {"scene": "architecture-re-review", "gate": "auto", "1": "复审登录超时修复"} -->'
+                                ),
+                            }
+                        ],
+                    },
+                },
+            },
+            # Turn 2: item_completed(UserMessage) with capitalized Text + mirrored response_item.
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [{"type": "Text", "text": "复审登录超时修复"}],
+                    },
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "复审登录超时修复"}],
+                },
+            },
+            # AgentMessage using plain `text` fallback + Turn 3 follow-up.
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "AgentMessage",
+                        "text": (
+                            "复审通过。\n"
+                            '<!-- pilot: {"scene": "deliver-and-verify", "gate": "auto", "1": "合入 main 并验证"} -->'
+                        ),
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [{"type": "Text", "text": "合入 main 并验证"}],
+                    },
+                },
+            },
+        ]
+        rollout_path.write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records),
+            encoding="utf-8",
+        )
+        os.utime(rollout_path, (now, now))
+
+        report = distill_chat_history(home, self.gemini, days=7, max_sessions_per_agent=10, now_ts=now)
+        codex_stats = report["sources"]["codex"]
+        self.assertEqual(codex_stats["filtered_machine_messages"], 3)
+        self.assertEqual(codex_stats["human_messages"], 3)
+        self.assertEqual(report["totals"]["manual_messages"], 1)
+        self.assertEqual(report["totals"]["pilot_expanded_messages"], 2)
+        self.assertEqual(report["pilot_activity"].get("scene:architecture-re-review"), 1)
+        self.assertEqual(report["pilot_activity"].get("scene:deliver-and-verify"), 1)
+        self.assertEqual(
+            [item["preview"] for item in report["sampled_prompts"]],
+            ["排查登录超时问题"],
+        )
+
+    def test_standalone_runtime_status_reports_codex_hooks_and_shares_single_owner(self) -> None:
+        # Failure means runtime.py and compiler.py diverge on Codex hook ownership,
+        # standalone `runtime.py status` misses or misreports `~/.codex/hooks.json`
+        # on the default install, or leaks `codex_hooks` into isolated sandboxes.
+        self.assertIs(profile_compiler.CODEX_HOOK_EVENTS, runtime.CODEX_HOOK_EVENTS)
+        self.assertIs(
+            profile_compiler.is_codex_pilot_hook_command,
+            runtime.is_codex_pilot_hook_command,
+        )
+        self.assertIs(
+            profile_compiler.is_codex_pilot_hook_entry,
+            runtime.is_codex_pilot_hook_entry,
+        )
+        self.assertIs(
+            profile_compiler.has_codex_pilot_hooks,
+            runtime.has_codex_pilot_hooks,
+        )
+        self.assertIs(
+            profile_compiler.merge_codex_hooks_json,
+            runtime.merge_codex_hooks_json,
+        )
+
+        home = self.root / "home"
+        default_gemini = home / ".gemini"
+        self.assertEqual(run_setup_default(self.root, "apply", "--preset", "recommended").returncode, 0)
+
+        # Default install without `~/.codex`: `codex_hooks` is omitted.
+        no_codex_res = run_default_engine(self.root, default_gemini, self.state, "status", "--json")
+        self.assertEqual(no_codex_res.returncode, 0, no_codex_res.stderr)
+        self.assertNotIn("codex_hooks", json.loads(no_codex_res.stdout))
+
+        # Create `~/.codex` without hooks.json: default install reports installed=False.
+        codex_dir = home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        expected_path = str((codex_dir / "hooks.json").resolve())
+        missing_hooks_json = run_default_engine(self.root, default_gemini, self.state, "status", "--json")
+        self.assertEqual(missing_hooks_json.returncode, 0, missing_hooks_json.stderr)
+        missing_report = json.loads(missing_hooks_json.stdout)
+        self.assertTrue(missing_report["ok"])
+        self.assertEqual(
+            missing_report["codex_hooks"],
+            {"path": expected_path, "installed": False},
+        )
+        missing_hooks_human = run_default_engine(self.root, default_gemini, self.state, "status")
+        self.assertEqual(missing_hooks_human.returncode, 0, missing_hooks_human.stderr)
+        self.assertIn("codex_hooks: no", missing_hooks_human.stdout)
+
+        # Apply upgrades `~/.codex/hooks.json`: standalone status reports installed=True.
+        self.assertEqual(run_setup_default(self.root, "apply", "--upgrade").returncode, 0)
+        installed_json = run_default_engine(self.root, default_gemini, self.state, "status", "--json")
+        self.assertEqual(installed_json.returncode, 0, installed_json.stderr)
+        installed_report = json.loads(installed_json.stdout)
+        self.assertTrue(installed_report["ok"])
+        self.assertEqual(
+            installed_report["codex_hooks"],
+            {"path": expected_path, "installed": True},
+        )
+        installed_human = run_default_engine(self.root, default_gemini, self.state, "status")
+        self.assertEqual(installed_human.returncode, 0, installed_human.stderr)
+        self.assertIn("codex_hooks: yes", installed_human.stdout)
+
+        # Isolated `--gemini-dir` sandbox must omit `codex_hooks` even when `$HOME/.codex` exists.
+        sandbox_res = run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "status",
+            "--json",
+            extra_env={"HOME": str(home)},
+        )
+        self.assertEqual(sandbox_res.returncode, 0, sandbox_res.stderr)
+        self.assertNotIn("codex_hooks", json.loads(sandbox_res.stdout))
+
+        # Duplicate Pilot groups before a custom hook must fail closed identically
+        # in both installer `pilot status` and standalone `runtime.py status`.
+        shifting_hooks = read_json(codex_dir / "hooks.json")
+        shifting_hooks["hooks"]["Stop"].append(copy.deepcopy(shifting_hooks["hooks"]["Stop"][-1]))
+        shifting_hooks["hooks"]["Stop"].append(
+            {"hooks": [{"type": "command", "command": "/usr/local/bin/custom-hook"}]}
+        )
+        write_json(codex_dir / "hooks.json", shifting_hooks)
+        installer_shift = json.loads(run_setup_default(self.root, "status").stdout)
+        standalone_shift_res = run_default_engine(
+            self.root, default_gemini, self.state, "status", "--json"
+        )
+        self.assertEqual(standalone_shift_res.returncode, 2)
+        standalone_shift = json.loads(standalone_shift_res.stdout)
+        self.assertFalse(installer_shift["codex_hooks"]["installed"])
+        self.assertFalse(standalone_shift["ok"])
+        self.assertEqual(
+            standalone_shift["codex_hooks"],
+            {"path": expected_path, "installed": False},
+        )
+        self.assertTrue(
+            any(runtime.CODEX_HOOK_TRUST_SHIFT_ERROR in msg for msg in installer_shift["drift"])
+        )
+        self.assertTrue(
+            any(runtime.CODEX_HOOK_TRUST_SHIFT_ERROR in msg for msg in standalone_shift["errors"])
+        )
+
+        # Corrupt `~/.codex/hooks.json` records an error and returns exit code 2.
+        (codex_dir / "hooks.json").write_text("{corrupt", encoding="utf-8")
+        corrupt_res = run_default_engine(self.root, default_gemini, self.state, "status", "--json")
+        self.assertEqual(corrupt_res.returncode, 2)
+        corrupt_report = json.loads(corrupt_res.stdout)
+        self.assertFalse(corrupt_report["ok"])
+        self.assertEqual(
+            corrupt_report["codex_hooks"],
+            {"path": expected_path, "installed": False},
+        )
+        self.assertTrue(any("hooks.json" in err for err in corrupt_report["errors"]))
+
+    def test_codex_prompt_entry_adapts_question_tool_in_workspace_and_custom_shortcuts(self) -> None:
+        # Failure means workspace `.pilot/project.json` or custom shortcuts leak
+        # AGY's `ask_question` tool name into Codex UserPromptSubmit expansions or
+        # alter AGY PreInvocation templates.
+        profile_path = self.root / "custom-profile.json"
+        profile = resolve_user_profile(load_default_profile(), preset="recommended")
+        profile["shortcuts"]["custom_entry"]["askentry"] = {
+            "command_id": "CMD_CUSTOM_ENTRY_ASKENTRY",
+            "description": "Custom entry referencing question tool",
+            "requires_arg": True,
+            "usage": "askentry <topic>",
+            "template": "先围绕 {arg} 澄清方案，遇分歧直接调用 `ask_question` 确认。",
+        }
+        profile["shortcuts"]["custom_comma"][",askcomma"] = {
+            "command_id": "CMD_CUSTOM_COMMA_ASKCOMMA",
+            "aliases": [",askcomma"],
+            "scene": "plan-and-orchestrate",
+            "title": "Custom comma referencing question tool",
+            "template": "检查 {arg} 边界，需要拍板时调用 `ask_question`。",
+        }
+        write_json(profile_path, profile)
+        apply_profile(self.root, self.gemini, "--profile", str(profile_path))
+
+        ws_overlay = self.root / "ws-ask-overlay"
+        write_json(
+            ws_overlay / ".pilot/project.json",
+            {
+                "schema": "the-pilot-project/v1",
+                "projectId": "demo-overlay",
+                "entry_order": ["triage"],
+                "entry_specs": {
+                    "triage": {
+                        "command_id": "CMD_WS_TRIAGE",
+                        "description": "Workspace entry with ask_question",
+                        "requires_arg": True,
+                        "usage": "triage <id>",
+                        "template": "排查 {arg}，必要时调用 `ask_question` 确认方向。",
+                    }
+                },
+            },
+        )
+        rollout = self.write_rollout(
+            "ask-adapt.jsonl",
+            [{"type": "session_meta", "payload": {"id": "codex-ask-adapt"}}],
+        )
+
+        expected_codex_tool = "`request_user_input` / `request_user_input_async`"
+        for idx, (prompt, marker) in enumerate(
+            (
+                ("triage 101", "【Pilot 启动口令 `triage` 展开】"),
+                (",triage 101", "【Pilot 快捷命令 `,triage` 展开】"),
+                ("askentry cache", "【Pilot 启动口令 `askentry` 展开】"),
+                (",askcomma cache", "【Pilot 快捷命令 `,askcomma` 展开】"),
+            ),
+            start=1,
+        ):
+            ctx = self.additional_context(
+                self.prompt_hook(
+                    "codex-ask-adapt",
+                    prompt,
+                    rollout,
+                    turn_id=f"t{idx}",
+                    cwd=ws_overlay,
+                )
+            )
+            self.assertIn(marker, ctx)
+            self.assertIn(expected_codex_tool, ctx)
+            self.assertNotIn("ask_question", ctx)
+
+        # User-supplied arguments containing literal `` `ask_question` `` must NEVER
+        # be rewritten in bare entry, comma, or append-arg expansion paths.
+        for idx, (prompt, marker, expect_adapted_template) in enumerate(
+            (
+                ("r `ask_question`", "【Pilot 启动口令 `r` 展开】", False),
+                (",r `ask_question`", "【Pilot 快捷命令 `,r` 展开】", False),
+                ("d `ask_question`", "【Pilot 启动口令 `d` 展开】", False),
+                ("triage `ask_question` gate", "【Pilot 启动口令 `triage` 展开】", True),
+                (",triage `ask_question` gate", "【Pilot 快捷命令 `,triage` 展开】", True),
+            ),
+            start=10,
+        ):
+            ctx = self.additional_context(
+                self.prompt_hook(
+                    "codex-ask-adapt",
+                    prompt,
+                    rollout,
+                    turn_id=f"t{idx}",
+                    cwd=ws_overlay,
+                )
+            )
+            self.assertIn(marker, ctx)
+            self.assertIn("`ask_question`", ctx)
+            if expect_adapted_template:
+                self.assertIn(expected_codex_tool, ctx)
+                self.assertIn("排查 `ask_question` gate", ctx)
+            else:
+                self.assertNotIn("request_user_input", ctx)
+
+        # AGY PreInvocation keeps `ask_question` unchanged (no-op for host == "agy").
+        agy_transcript = write_transcript(
+            self.root,
+            "agy-ask-adapt.jsonl",
+            [{"type": "USER_INPUT", "content": "triage 101"}],
+        )
+        for prompt in ("triage 101", ",triage 101", "askentry cache", ",askcomma cache"):
+            agy_res = run_engine(
+                self.root,
+                self.gemini,
+                self.state,
+                "hook",
+                "--event",
+                "PreInvocation",
+                stdin=payload(
+                    "agy-ask-adapt",
+                    lastUserInput=prompt,
+                    transcriptPath=str(agy_transcript),
+                    workspacePaths=[str(ws_overlay)],
+                ),
+            )
+            self.assertEqual(agy_res.returncode, 0, agy_res.stderr)
+            agy_data = json.loads(agy_res.stdout)
+            injected = "\n".join(
+                str(step.get("ephemeralMessage") or "") for step in agy_data.get("injectSteps", [])
+            )
+            self.assertIn("`ask_question`", injected)
+            self.assertNotIn("request_user_input", injected)
+
 
 if __name__ == "__main__":
     unittest.main()
