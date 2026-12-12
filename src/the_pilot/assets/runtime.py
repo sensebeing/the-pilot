@@ -81,11 +81,58 @@ WORKER_AGENT_ALIASES = {
 }
 ORCA_AGENT_IDS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
 PILOT_HOSTS = ("agy", "codex")
+CODEX_HOOK_EVENTS = ("UserPromptSubmit", "Stop")
 HOST_QUESTION_TOOLS = {
     "agy": "`ask_question`",
     "codex": "`request_user_input` / `request_user_input_async`",
 }
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "agy": "AGY"}
+
+
+def is_codex_pilot_hook_command(command: str) -> bool:
+    """Match a Turn Pilot Codex hook command deterministically without regex."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    try:
+        hook_idx = tokens.index("hook")
+    except ValueError:
+        return False
+    if hook_idx < 2 or Path(tokens[hook_idx - 1]).name != "runtime.py":
+        return False
+    flags = tokens[hook_idx + 1 :]
+    host_val = ""
+    event_val = ""
+    index = 0
+    while index < len(flags):
+        token = flags[index]
+        if token == "--host" and index + 1 < len(flags):
+            host_val = flags[index + 1]
+            index += 2
+        elif token.startswith("--host="):
+            host_val = token.partition("=")[2]
+            index += 1
+        elif token == "--event" and index + 1 < len(flags):
+            event_val = flags[index + 1]
+            index += 2
+        elif token.startswith("--event="):
+            event_val = token.partition("=")[2]
+            index += 1
+        else:
+            return False
+    return host_val == "codex" and event_val in CODEX_HOOK_EVENTS
+
+
+def is_codex_pilot_hook_entry(entry: Any) -> bool:
+    """Return True when a Codex hooks.json entry invokes Turn Pilot's runtime."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("type") == "command"
+        and is_codex_pilot_hook_command(str(entry.get("command") or ""))
+    )
 
 
 def host_question_tool(host: str = "agy") -> str:
@@ -3464,6 +3511,7 @@ def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[s
                 if command:
                     expanded = render_template(str(command.get("template") or ""), arg=arg)
                     if expanded:
+                        expanded = adapt_guidance_for_host(expanded, host)
                         state["last_scene"] = str(command.get("scene") or "")
                         state["workflow_type"] = str(command.get("workflow_type") or "")
                         message = (
@@ -3480,6 +3528,7 @@ def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[s
                     if not requires_arg or arg:
                         expanded = render_template(str(spec.get("template") or ""), arg=arg)
                         if expanded:
+                            expanded = adapt_guidance_for_host(expanded, host)
                             state["workflow_type"] = str(spec.get("workflow_type") or "")
                             message = (
                                 f"【Pilot 启动口令 `{key}` 展开】"
@@ -4341,11 +4390,67 @@ def command_sync() -> int:
     return 0
 
 
+def _inspect_codex_hooks_status() -> tuple[dict[str, Any] | None, str]:
+    """Inspect ``~/.codex/hooks.json`` on the default install when ``~/.codex`` exists."""
+    home = Path.home().resolve()
+    if GEMINI_DIR.resolve() != (home / ".gemini").resolve():
+        return None, ""
+    codex_dir = home / ".codex"
+    if not codex_dir.is_dir():
+        return None, ""
+    codex_hooks_path = codex_dir / "hooks.json"
+    if not codex_hooks_path.exists() and not codex_hooks_path.is_symlink():
+        return {"path": str(codex_hooks_path), "installed": False}, ""
+    raw, status, detail = load_json(codex_hooks_path)
+    if status != "ok" or raw is None:
+        return {"path": str(codex_hooks_path), "installed": False}, detail
+    hooks_map = raw.get("hooks")
+    if hooks_map is None:
+        return {"path": str(codex_hooks_path), "installed": False}, ""
+    if not isinstance(hooks_map, dict):
+        return (
+            {"path": str(codex_hooks_path), "installed": False},
+            f"{codex_hooks_path}: hooks must be a JSON object",
+        )
+    installed = True
+    for event in CODEX_HOOK_EVENTS:
+        groups = hooks_map.get(event)
+        if groups is None:
+            installed = False
+            continue
+        if not isinstance(groups, list):
+            return (
+                {"path": str(codex_hooks_path), "installed": False},
+                f"{codex_hooks_path}: hooks.{event} must be a JSON array",
+            )
+        event_found = False
+        for group in groups:
+            if not isinstance(group, dict):
+                return (
+                    {"path": str(codex_hooks_path), "installed": False},
+                    f"{codex_hooks_path}: hooks.{event} group must be a JSON object",
+                )
+            entries = group.get("hooks")
+            if entries is None:
+                continue
+            if not isinstance(entries, list):
+                return (
+                    {"path": str(codex_hooks_path), "installed": False},
+                    f"{codex_hooks_path}: hooks.{event} group hooks must be a JSON array",
+                )
+            if any(is_codex_pilot_hook_entry(entry) for entry in entries):
+                event_found = True
+        if not event_found:
+            installed = False
+    return {"path": str(codex_hooks_path), "installed": installed}, ""
+
+
 def command_status(as_json: bool) -> int:
     profile, profile_status, profile_err = load_profile()
     scenes, scene_errors = scan_scenes()
     config, config_status, config_err = load_config()
     hooks, hooks_status, hooks_err = load_json(GEMINI_DIR / "config" / "hooks.json")
+    codex_hooks, codex_hooks_err = _inspect_codex_hooks_status()
     errors = []
     for status, error in (
         (profile_status, profile_err),
@@ -4354,6 +4459,8 @@ def command_status(as_json: bool) -> int:
     ):
         if status != "ok":
             errors.append(error)
+    if codex_hooks_err:
+        errors.append(codex_hooks_err)
     errors.extend(scene_errors)
     profile_data = profile or {}
     config_data = config or {}
@@ -4389,6 +4496,8 @@ def command_status(as_json: bool) -> int:
         "engine": str(Path(__file__).resolve()),
         "profile": str(PROFILE_PATH),
     }
+    if codex_hooks is not None:
+        report["codex_hooks"] = codex_hooks
     if models := current_worker_models(profile_data):
         report["worker_models"] = models
     if as_json:
@@ -4400,6 +4509,8 @@ def command_status(as_json: bool) -> int:
         print("scenes: " + (", ".join(report["scenes"]) or "（无）"))
         print("entry: " + (", ".join(report["entry_shortcuts"]) or "（无）"))
         print("hooks_group: " + ("yes" if report["hooks_group"] else "no"))
+        if codex_hooks is not None:
+            print("codex_hooks: " + ("yes" if codex_hooks["installed"] else "no"))
     return 2 if errors else 0
 
 

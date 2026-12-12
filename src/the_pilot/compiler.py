@@ -9,6 +9,7 @@ from typing import Any
 
 from .assets.runtime import (
     AGENT_LABELS,
+    CODEX_HOOK_EVENTS,
     INTERACTIVE_PICKER_HOOK_MATCHER,
     adapt_guidance_for_host,
     entry_comma_command,
@@ -16,6 +17,8 @@ from .assets.runtime import (
     format_worker_executor_clause,
     format_worker_launch_flags,
     format_worker_secondary_hint,
+    is_codex_pilot_hook_command,
+    is_codex_pilot_hook_entry,
 )
 from .defaults import (
     COORDINATOR_AGENTS,
@@ -40,8 +43,6 @@ from .project import ProfileError, project_specs
 from .profile import _copy_mapping, validate_profile
 
 LEGACY_ORCHESTRATION_HEADING = "## 子 Agent 与多任务编排规范（Orca Orchestration："
-
-CODEX_HOOK_EVENTS = ("UserPromptSubmit", "Stop")
 
 CODEX_HOOK_STATUS_MESSAGES = {
     "UserPromptSubmit": "Turn Pilot: expanding prompt",
@@ -607,51 +608,6 @@ def strip_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
     return registry
 
 
-def is_codex_pilot_hook_command(command: str) -> bool:
-    """Match a Turn Pilot Codex hook command deterministically without regex."""
-    if not isinstance(command, str) or not command.strip():
-        return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return False
-    try:
-        hook_idx = tokens.index("hook")
-    except ValueError:
-        return False
-    if hook_idx < 2 or Path(tokens[hook_idx - 1]).name != "runtime.py":
-        return False
-    flags = tokens[hook_idx + 1 :]
-    host_val = ""
-    event_val = ""
-    index = 0
-    while index < len(flags):
-        token = flags[index]
-        if token == "--host" and index + 1 < len(flags):
-            host_val = flags[index + 1]
-            index += 2
-        elif token.startswith("--host="):
-            host_val = token.partition("=")[2]
-            index += 1
-        elif token == "--event" and index + 1 < len(flags):
-            event_val = flags[index + 1]
-            index += 2
-        elif token.startswith("--event="):
-            event_val = token.partition("=")[2]
-            index += 1
-        else:
-            return False
-    return host_val == "codex" and event_val in CODEX_HOOK_EVENTS
-
-
-def _is_codex_pilot_hook_entry(entry: Any) -> bool:
-    return (
-        isinstance(entry, dict)
-        and entry.get("type") == "command"
-        and is_codex_pilot_hook_command(str(entry.get("command") or ""))
-    )
-
-
 def _codex_pilot_hook_group(event: str, engine_path: str) -> dict[str, Any]:
     quoted_engine = shlex.quote(str(Path(engine_path).expanduser().resolve()))
     return {
@@ -703,7 +659,7 @@ def _non_pilot_hook_coordinates(
     coords: list[tuple[int, int, dict[str, Any]]] = []
     for group_idx, group in enumerate(groups):
         for hook_idx, entry in enumerate(group.get("hooks") or []):
-            if not _is_codex_pilot_hook_entry(entry):
+            if not is_codex_pilot_hook_entry(entry):
                 coords.append((group_idx, hook_idx, entry))
     return coords
 
@@ -725,7 +681,7 @@ def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[s
         placed = False
         for group in groups:
             entries = list(group.get("hooks") or [])
-            pilot_mask = [_is_codex_pilot_hook_entry(entry) for entry in entries]
+            pilot_mask = [is_codex_pilot_hook_entry(entry) for entry in entries]
             if entries and all(pilot_mask):
                 if not placed:
                     updated.append(desired)
@@ -759,7 +715,7 @@ def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
         removed_any = False
         for group in groups:
             entries = list(group.get("hooks") or [])
-            pilot_mask = [_is_codex_pilot_hook_entry(entry) for entry in entries]
+            pilot_mask = [is_codex_pilot_hook_entry(entry) for entry in entries]
             if not any(pilot_mask):
                 updated.append(group)
                 continue
@@ -787,7 +743,7 @@ def has_any_codex_pilot_hook(existing: dict[str, Any]) -> bool:
     for event in CODEX_HOOK_EVENTS:
         groups = _validated_codex_event_groups(hooks_map, event)
         if any(
-            _is_codex_pilot_hook_entry(entry)
+            is_codex_pilot_hook_entry(entry)
             for group in groups
             for entry in (group.get("hooks") or [])
         ):
@@ -802,7 +758,7 @@ def has_codex_pilot_hooks(existing: dict[str, Any], engine_path: str) -> tuple[b
     for event in CODEX_HOOK_EVENTS:
         groups = _validated_codex_event_groups(hooks_map, event)
         if not any(
-            _is_codex_pilot_hook_entry(entry)
+            is_codex_pilot_hook_entry(entry)
             for group in groups
             for entry in (group.get("hooks") or [])
         ):
