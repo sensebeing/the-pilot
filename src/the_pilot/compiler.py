@@ -40,6 +40,13 @@ from .profile import _copy_mapping, validate_profile
 
 LEGACY_ORCHESTRATION_HEADING = "## 子 Agent 与多任务编排规范（Orca Orchestration："
 
+CODEX_HOOK_EVENTS = ("UserPromptSubmit", "Stop")
+
+CODEX_HOOK_STATUS_MESSAGES = {
+    "UserPromptSubmit": "Turn Pilot: expanding prompt",
+    "Stop": "Turn Pilot: checking next step",
+}
+
 _COORDINATOR_TIER1_CLAUSES: dict[str, str] = {
     "agy": (
         f"原生 **{AGENT_LABELS['agy']}**（`antigravity`），直接 `agy --dangerously-skip-permissions`，"
@@ -330,6 +337,60 @@ def strip_orchestration_md(existing: str) -> str:
     return remainder.rstrip("\n") + "\n" if remainder else ""
 
 
+def merge_codex_agents_md(existing: str, block: str) -> str:
+    """Install the full profile block into Codex AGENTS.md, migrating orchestration."""
+    text = existing or ""
+    profile_bounds = _block_bounds(text)
+    orch_bounds = _orchestration_block_bounds(text)
+    if profile_bounds is not None and orch_bounds is not None:
+        raise ValueError(
+            "AGENTS.md 同时包含 THE_PILOT_PROFILE 与 THE_PILOT_ORCHESTRATION 托管块；请先清理其中一个后重试"
+        )
+    if profile_bounds is not None:
+        return merge_gemini_md(text, block)
+    _assert_scenes_markers_managed(text, None)
+    rendered = block if block.endswith("\n") else block + "\n"
+    if orch_bounds is not None:
+        start, end = orch_bounds
+        suffix = text[end:]
+        if suffix.startswith("\n"):
+            suffix = suffix[1:]
+        merged = text[:start] + rendered + suffix
+        return merged if merged.endswith("\n") else merged + "\n"
+    legacy = _legacy_orchestration_heading_positions(text)
+    if len(legacy) > 1:
+        raise ValueError(
+            "Agent 全局指引存在多处未托管的「## 子 Agent 与多任务编排规范"
+            "（Orca Orchestration：」章节，无法安全迁移；请只保留一处后重试"
+        )
+    if legacy:
+        start = legacy[0]
+        end = _markdown_section_end(text, start)
+        prefix = text[:start].rstrip("\n")
+        suffix = text[end:].lstrip("\n")
+        parts = [part for part in (prefix, rendered.rstrip("\n"), suffix.rstrip("\n")) if part]
+        return "\n\n".join(parts) + "\n"
+    if not text.strip():
+        return rendered
+    return text.rstrip("\n") + "\n\n" + rendered
+
+
+def strip_codex_agents_md(existing: str) -> str:
+    """Remove the managed profile or orchestration block from Codex AGENTS.md."""
+    text = existing or ""
+    profile_bounds = _block_bounds(text)
+    orch_bounds = _orchestration_block_bounds(text)
+    if profile_bounds is not None and orch_bounds is not None:
+        raise ValueError(
+            "AGENTS.md 同时包含 THE_PILOT_PROFILE 与 THE_PILOT_ORCHESTRATION 托管块；请先清理其中一个后重试"
+        )
+    if profile_bounds is not None:
+        return strip_gemini_md(text)
+    if orch_bounds is not None:
+        return strip_orchestration_md(text)
+    return text
+
+
 def _orchestration_block_bounds(text: str) -> tuple[int, int] | None:
     """Return the managed orchestration block, failing closed on ambiguity."""
     begins = _find_all_positions(text, ORCHESTRATION_BEGIN)
@@ -537,6 +598,175 @@ def strip_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
     registry.pop(HOOK_GROUP, None)
     registry.pop(LEGACY_HOOK_GROUP, None)
     return registry
+
+
+def is_codex_pilot_hook_command(command: str) -> bool:
+    """Match a Turn Pilot Codex hook command deterministically without regex."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    try:
+        hook_idx = tokens.index("hook")
+    except ValueError:
+        return False
+    if hook_idx < 2 or Path(tokens[hook_idx - 1]).name != "runtime.py":
+        return False
+    flags = tokens[hook_idx + 1 :]
+    host_val = ""
+    event_val = ""
+    index = 0
+    while index < len(flags):
+        token = flags[index]
+        if token == "--host" and index + 1 < len(flags):
+            host_val = flags[index + 1]
+            index += 2
+        elif token.startswith("--host="):
+            host_val = token.partition("=")[2]
+            index += 1
+        elif token == "--event" and index + 1 < len(flags):
+            event_val = flags[index + 1]
+            index += 2
+        elif token.startswith("--event="):
+            event_val = token.partition("=")[2]
+            index += 1
+        else:
+            return False
+    return host_val == "codex" and event_val in CODEX_HOOK_EVENTS
+
+
+def _is_codex_pilot_hook_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("type") == "command"
+        and is_codex_pilot_hook_command(str(entry.get("command") or ""))
+    )
+
+
+def _codex_pilot_hook_group(event: str, engine_path: str) -> dict[str, Any]:
+    quoted_engine = shlex.quote(str(Path(engine_path).expanduser().resolve()))
+    return {
+        "hooks": [
+            {
+                "type": "command",
+                "command": f"python3 {quoted_engine} hook --host codex --event {event}",
+                "timeout": 10,
+                "statusMessage": CODEX_HOOK_STATUS_MESSAGES[event],
+            }
+        ]
+    }
+
+
+def _validated_codex_hooks_root(existing: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    registry = _copy_mapping(existing, "codex hooks registry") if existing else {}
+    raw_hooks = registry.get("hooks")
+    if raw_hooks is None:
+        hooks_map: dict[str, Any] = {}
+    elif isinstance(raw_hooks, dict):
+        hooks_map = dict(raw_hooks)
+    else:
+        raise ValueError("Codex hooks.json 的 hooks 字段必须是 JSON 对象")
+    registry["hooks"] = hooks_map
+    return registry, hooks_map
+
+
+def _validated_codex_event_groups(hooks_map: dict[str, Any], event: str) -> list[dict[str, Any]]:
+    raw_groups = hooks_map.get(event)
+    if raw_groups is None:
+        return []
+    if not isinstance(raw_groups, list):
+        raise ValueError(f"Codex hooks.json 的 hooks.{event} 必须是 JSON 数组")
+    groups: list[dict[str, Any]] = []
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组项必须是 JSON 对象")
+        raw_entries = group.get("hooks")
+        if raw_entries is not None and not isinstance(raw_entries, list):
+            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组内 hooks 必须是 JSON 数组")
+        groups.append(dict(group))
+    return groups
+
+
+def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[str, Any]:
+    """Append or update Turn Pilot Codex hooks without reordering existing entries."""
+    registry, hooks_map = _validated_codex_hooks_root(existing)
+    for event in CODEX_HOOK_EVENTS:
+        groups = _validated_codex_event_groups(hooks_map, event)
+        desired = _codex_pilot_hook_group(event, engine_path)
+        updated: list[dict[str, Any]] = []
+        placed = False
+        for group in groups:
+            entries = list(group.get("hooks") or [])
+            pilot_mask = [_is_codex_pilot_hook_entry(entry) for entry in entries]
+            if entries and all(pilot_mask):
+                if not placed:
+                    updated.append(desired)
+                    placed = True
+                continue
+            if any(pilot_mask):
+                cleaned_group = dict(group)
+                cleaned_group["hooks"] = [
+                    entry for entry, is_pilot in zip(entries, pilot_mask) if not is_pilot
+                ]
+                updated.append(cleaned_group)
+                continue
+            updated.append(group)
+        if not placed:
+            updated.append(desired)
+        hooks_map[event] = updated
+    return registry
+
+
+def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
+    """Remove only Turn Pilot hook entries from Codex hooks.json, preserving indices."""
+    if not existing or "hooks" not in existing:
+        return _copy_mapping(existing, "codex hooks registry") if existing else {}
+    registry, hooks_map = _validated_codex_hooks_root(existing)
+    for event in CODEX_HOOK_EVENTS:
+        if event not in hooks_map:
+            continue
+        groups = _validated_codex_event_groups(hooks_map, event)
+        updated: list[dict[str, Any]] = []
+        removed_any = False
+        for group in groups:
+            entries = list(group.get("hooks") or [])
+            pilot_mask = [_is_codex_pilot_hook_entry(entry) for entry in entries]
+            if not any(pilot_mask):
+                updated.append(group)
+                continue
+            removed_any = True
+            remaining = [
+                entry for entry, is_pilot in zip(entries, pilot_mask) if not is_pilot
+            ]
+            if remaining:
+                cleaned_group = dict(group)
+                cleaned_group["hooks"] = remaining
+                updated.append(cleaned_group)
+        if removed_any and not updated:
+            hooks_map.pop(event, None)
+        else:
+            hooks_map[event] = updated
+    return registry
+
+
+def has_codex_pilot_hooks(existing: dict[str, Any], engine_path: str) -> tuple[bool, bool]:
+    """Return ``(installed, up_to_date)`` for Codex hooks.json."""
+    _, hooks_map = _validated_codex_hooks_root(existing)
+    installed = True
+    for event in CODEX_HOOK_EVENTS:
+        groups = _validated_codex_event_groups(hooks_map, event)
+        if not any(
+            _is_codex_pilot_hook_entry(entry)
+            for group in groups
+            for entry in (group.get("hooks") or [])
+        ):
+            installed = False
+    if not installed:
+        return False, False
+    expected = merge_codex_hooks_json(existing, engine_path)
+    return True, existing == expected
 
 
 def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:

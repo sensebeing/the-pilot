@@ -54,7 +54,7 @@
 
 ### 4. 快捷命令一键展开
 
-在聊天输入框里直接输入简短口令，`PreInvocation` 钩子会在发送前自动展开为完整的工程提示词或执行运行时切换：
+在聊天输入框里直接输入简短口令，`PreInvocation`（Antigravity）或 `UserPromptSubmit`（Codex CLI）钩子会在发送前自动展开为完整的工程提示词或执行运行时切换：
 
 | 快捷命令 | 作用 |
 | --- | --- |
@@ -110,7 +110,7 @@
 
 ```mermaid
 flowchart TD
-    A["用户输入或快捷命令 (r / d / ,1 / ,2 / ,mode / ,worker)"] --> B["PreInvocation 钩子 (runtime.py)"]
+    A["用户输入或快捷命令 (r / d / ,1 / ,2 / ,mode / ,worker)"] --> B["输入阶段钩子：PreInvocation (AGY) / UserPromptSubmit (Codex)"]
     B --> C["展开快捷命令、切换候选指令或热加载 Worker 优先级"]
     C --> D["主会话执行回合（子工作区 Worker 自动静默跳过）"]
     D --> E["Stop 钩子：检查会话转录与末尾 JSON 标签"]
@@ -120,7 +120,7 @@ flowchart TD
     E -->|合法 JSON 标签 + gate 模式下 gate=auto 且未超上限| I["核验终端空闲证据后自动提交 ,1 到 Orca 终端"]
 ```
 
-1. **未答提问转录核验**：每次 `Stop` 事件触发时，`runtime.py` 会读取会话转录（截断行自动从 `transcript_full.jsonl` 补齐），确认当前回合所有 `ask_question`、`AskUserQuestion`、`request_user_input` 均已拿到用户回答，否则绝不执行预填或自动回车。
+1. **未答提问转录核验**：每次 `Stop` 事件触发时，`runtime.py` 会读取会话转录（AGY `transcript.jsonl` + `transcript_full.jsonl` 补齐，或 Codex `rollout-*.jsonl` 规范投影），确认当前回合所有 `ask_question`、`AskUserQuestion`、`request_user_input`、`request_user_input_async` 均已落定，否则绝不执行预填或自动回车。
 2. **零正则 JSON 标签扫描**：使用识别字符串引号状态的扫描器提取末尾 `<!-- pilot: ... -->` 并调用 `json.loads`。标签缺失、重复或格式非法时一律按暂停处理。
 3. **文件锁幂等投递**：向 Orca 终端发送按键前，先在 `fcntl` 排他锁下记录 `pending` 投递预留状态。若 `orca terminal send` 超时或状态不明，自动冻结后续自动回车（直到用户手动输入或执行 `,pilot recover`），防止重复发送。
 
@@ -171,14 +171,9 @@ pilot apply --preset recommended --json
 pilot status --json
 ```
 
-使用默认的 `$HOME/.gemini` 安装时，`pilot apply` 和升级会在 `~/.zshenv` 及已存在的
-`~/.bash_profile`、`~/.bashrc`、`~/.profile` 中维护托管启动块。启动块将
-`AGY_CLI_OSC7501` 默认为 `off`。交互式 `agy` 启动前，带初始提示词时宣告 `working`，
-显式恢复会话且无初始提示词时宣告 `done`。无提示词的新会话不发送启动帧，Orca 等到
-`agy` 进入前台后再投递输入。显式设为 `on` 时跳过启动宣告。`SessionStart` 钩子宣告
-新会话状态，无需等待项目同步。
-Pilot 在同一帧中先写 OSC 7501 活动状态，再写 OSC 2 标题，使 Orca 能在终端输出丢失后
-恢复就绪状态。等待回答或保留草稿时使用中性标题，防止投递覆盖输入。
+使用默认的 `$HOME/.gemini` 安装时，`pilot apply` 和升级还会对称维护：
+- `~/.zshenv` 及已存在的 `~/.bash_profile`、`~/.bashrc`、`~/.profile` 中的 AGY 启动块（`AGY_CLI_OSC7501` 默认为 `off`，仅包裹交互式 `agy` 并使用 OSC 7501 + OSC 2 帧；不包裹 `codex`，也不对 Codex 发送 OSC 7501）。
+- 当 `~/.codex` 目录已存在时，将完整 `THE_PILOT_PROFILE` 写入 `~/.codex/AGENTS.md`，并在 `~/.codex/hooks.json` 末尾幂等追加 `UserPromptSubmit` 与 `Stop` 钩子（不重排既有 Hook、不触碰 `~/.codex/config.toml`）。首次写入后在 Codex 中执行一次 `/hooks` 信任确认即可生效。
 
 ---
 
@@ -234,16 +229,16 @@ Pilot 在同一帧中先写 OSC 7501 活动状态，再写 OSC 2 标题，使 Or
 | --- | --- |
 | `pilot probe --json` | 只读探测已安装的个人偏好与本机可用的 Agent CLI（`codex`、`claude`、`agy`）。 |
 | `pilot distill [--days 7] [--max-sessions 80] --json` | 只读扫描最近 N 天多 Agent 聊天记录（`antigravity`、`claude`、`codex`、`cursor`），提炼重复输入模式与流水线健康度诊断。 |
-| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | 编译并原子安装 `<gemini-dir>/config/the-pilot/runtime.py`、`profile.json`、`config.json`、`scenes/*.md`、`GEMINI.md` 托管块、`the-pilot` Hook 组及默认 Home 的 Shell 托管块。仅在显式传入 `--preset` 或 `--profile` 时替换已安装的个人偏好。 |
+| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | 编译并原子安装 `<gemini-dir>/config/the-pilot/runtime.py`、`profile.json`、`config.json`、`scenes/*.md`、`GEMINI.md` 托管块、AGY `the-pilot` Hook 组、默认 Home 的 Shell 托管块，并在 `~/.codex` 存在时同步 `~/.codex/AGENTS.md` 与 `~/.codex/hooks.json`。仅在显式传入 `--preset` 或 `--profile` 时替换已安装的个人偏好。 |
 | `pilot self-update [--project-only] --json` | 在文件排他锁下快进 `main`、刷新 CLI 和技能软链，并重新编译。`--project-only` 执行钩子的本地热同步，可安排后台更新。 |
-| `pilot status --json` | 检查安装完整性、当前模式、执行器优先级、`auto_update` 状态与产物漂移，包括默认 Home 的 Shell 托管块。 |
-| `pilot uninstall --json` | 移除托管文件、`GEMINI.md` 与 Shell 托管块及 Hook 条目，保留其他用户配置和 Shell 启动文件。 |
+| `pilot status --json` | 检查安装完整性、当前模式、执行器优先级、`auto_update` 状态、Codex Hook 状态与产物漂移，包括默认 Home 的 Shell 托管块。 |
+| `pilot uninstall --json` | 移除托管文件、`GEMINI.md` / `AGENTS.md` / `CLAUDE.md` 与 Shell 托管块及 AGY/Codex Turn Pilot Hook 条目，保留其他用户配置与既有 Hook。 |
 | `pilot mode [status\|gate\|confirm\|off]` | 查看或切换 Turn Pilot 模式（`gate`、`confirm`、`off`）。 |
 | `pilot worker [status\|codex\|claude\|cc]` | 查看或持久化子会话执行器优先级（`codex > claude` 或 `claude > codex`），并在下一轮热加载。 |
-| `pilot sync` | 手工编辑已安装的 `scenes/*.md` 后，将其同步刷新到 `GEMINI.md` 场景段。 |
+| `pilot sync` | 手工编辑已安装的 `scenes/*.md` 后，将其同步刷新到 `GEMINI.md` 与 `~/.codex/AGENTS.md` 场景段。 |
 | `pilot set <shortcut> <template>` | 将口令模板保存到 `profile.json`。修改仓库口令时，在对应工作区运行。 |
 | `pilot log [--lines <n>]` | 查看 `state/pilot.log` 中的结构化运行时投递日志。 |
-| `pilot hook --event <SessionStart\|PreInvocation\|Stop>` | 供宿主 Agent 运行时调用的生命周期 Hook 入口。 |
+| `pilot hook [--host <agy\|codex>] --event <SessionStart\|PreInvocation\|UserPromptSubmit\|Stop>` | 供宿主 Agent 运行时（Antigravity 或 Codex CLI）调用的生命周期 Hook 入口。 |
 
 ---
 

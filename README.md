@@ -54,7 +54,7 @@ A configurable consecutive turn cap (default `8`) falls back to prefill-only if 
 
 ### 4. Expands short commands in the chat box
 
-Type short aliases directly into the chat input box; the `PreInvocation` hook expands them before the turn starts:
+Type short aliases directly into the chat input box; the `PreInvocation` (Antigravity) or `UserPromptSubmit` (Codex CLI) hook expands them before the turn starts:
 
 | Shortcut | What it does |
 | --- | --- |
@@ -113,7 +113,7 @@ business goal and Anchor 0.
 
 ```mermaid
 flowchart TD
-    A["User input or Shortcut (r / d / ,1 / ,2 / ,mode / ,worker)"] --> B["PreInvocation Hook (runtime.py)"]
+    A["User input or Shortcut (r / d / ,1 / ,2 / ,mode / ,worker)"] --> B["Prompt Entry Hook: PreInvocation (AGY) / UserPromptSubmit (Codex)"]
     B --> C["Expand shortcut, switch candidate, or hot-reload worker priority"]
     C --> D["Coordinator Turn (Dispatched Workers stay silent)"]
     D --> E["Stop Hook: inspect transcript & trailing JSON tag"]
@@ -123,7 +123,7 @@ flowchart TD
     E -->|Valid JSON tag + gate=auto in gate mode under turn cap| I["Verify terminal idle & auto-submit ,1 into Orca terminal"]
 ```
 
-1. **Transcript question check**: On `Stop`, `runtime.py` inspects the conversation transcript (hydrating truncated lines from `transcript_full.jsonl` when needed) to verify that every `ask_question`, `AskUserQuestion`, or `request_user_input` call in the turn has been answered before allowing any prefill or auto-submit.
+1. **Transcript question check**: On `Stop`, `runtime.py` inspects the conversation transcript (Antigravity `transcript.jsonl` + `transcript_full.jsonl` hydration, or Codex `rollout-*.jsonl` projection) to verify that every `ask_question`, `AskUserQuestion`, `request_user_input`, or `request_user_input_async` call in the turn has settled before allowing any prefill or auto-submit.
 2. **JSON-string-aware tag parser**: Locates the trailing `<!-- pilot: ... -->` block without regular expressions and parses it via `json.loads`. Missing, duplicate, or malformed tags fail closed.
 3. **Idempotent terminal delivery**: Records a `pending` reservation under an exclusive `fcntl` file lock before calling `orca terminal send`. If terminal delivery times out or returns an ambiguous state, auto-submit freezes until you type a message or run `,pilot recover`, preventing duplicate submissions.
 
@@ -174,17 +174,9 @@ pilot apply --preset recommended --json
 pilot status --json
 ```
 
-For the default `$HOME/.gemini` installation, `pilot apply` and upgrades manage
-the shell startup block in `~/.zshenv` and any existing `~/.bash_profile`,
-`~/.bashrc`, and `~/.profile`. The block defaults `AGY_CLI_OSC7501` to `off`
-and wraps interactive `agy` launches. Before launch, it announces `working`
-for an initial prompt and `done` for an explicit resume without a prompt. A
-fresh launch without a prompt emits no boot frame, so Orca can wait for `agy`
-to take the foreground before delivering input. An explicit `on` skips the
-boot announcement. The `SessionStart` hook announces new sessions without
-waiting for project sync. Pilot writes OSC 7501 activity followed by the OSC 2
-title in one frame so Orca can retain readiness across terminal output gaps.
-A pending question or draft uses a neutral title to protect the input from delivery.
+For the default `$HOME/.gemini` installation, `pilot apply` and upgrades also:
+- Manage the AGY shell startup block in `~/.zshenv` and any existing `~/.bash_profile`, `~/.bashrc`, and `~/.profile` (`AGY_CLI_OSC7501` defaults to `off`; interactive `agy` launches announce `working` or `done` via paired OSC 7501 + OSC 2 frames while `codex` is never shell-wrapped or given OSC 7501 frames).
+- When `~/.codex` already exists, symmetrically maintain the full `THE_PILOT_PROFILE` block in `~/.codex/AGENTS.md` and append `UserPromptSubmit` / `Stop` entries to `~/.codex/hooks.json` without reordering existing hooks or touching `~/.codex/config.toml`. Approve the newly added Turn Pilot hooks once in Codex via `/hooks`.
 
 ---
 
@@ -240,16 +232,16 @@ Check update status anytime via `pilot status --json` (`auto_update` field) or t
 | --- | --- |
 | `pilot probe --json` | Read-only discovery of installed profile and available agent CLIs (`codex`, `claude`, `agy`). |
 | `pilot distill [--days 7] [--max-sessions 80] --json` | Read-only distillation of recent local agent chat logs (`antigravity`, `claude`, `codex`, `cursor`) into recurring prompt patterns and pipeline health diagnostics. |
-| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | Compile and atomically install `<gemini-dir>/config/the-pilot/runtime.py`, `profile.json`, `config.json`, `scenes/*.md`, the `GEMINI.md` block, the `the-pilot` Hook group, and the default-home shell block. Installed preferences are preserved unless `--preset` or `--profile` is given. |
+| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | Compile and atomically install `<gemini-dir>/config/the-pilot/runtime.py`, `profile.json`, `config.json`, `scenes/*.md`, the `GEMINI.md` block, the AGY `the-pilot` Hook group, the default-home shell block, and (when `~/.codex` exists) `~/.codex/AGENTS.md` + `~/.codex/hooks.json`. Installed preferences are preserved unless `--preset` or `--profile` is given. |
 | `pilot self-update [--project-only] --json` | Pull clean `main`, refresh CLI and skill symlinks, and recompile under an exclusive lock. `--project-only` runs the local hook sync and can schedule a background update. |
-| `pilot status --json` | Verify installation health, active mode, worker priority, `auto_update` status, and artifact drift, including the default-home shell block. |
-| `pilot uninstall --json` | Remove managed files, `GEMINI.md` and shell blocks, and Hook entries while preserving unrelated user config and shell startup files. |
+| `pilot status --json` | Verify installation health, active mode, worker priority, `auto_update` status, Codex hooks status, and artifact drift, including the default-home shell block. |
+| `pilot uninstall --json` | Remove managed files, `GEMINI.md` / `AGENTS.md` / `CLAUDE.md` / shell blocks, and AGY/Codex Turn Pilot Hook entries while preserving unrelated user config and other hooks. |
 | `pilot mode [status\|gate\|confirm\|off]` | Inspect or switch Turn Pilot mode (`gate`, `confirm`, `off`). |
 | `pilot worker [status\|codex\|claude\|cc]` | Inspect or persist worker priority (`codex > claude` vs. `claude > codex`) and schedule next-turn hot reload. |
-| `pilot sync` | Re-sync the `GEMINI.md` scene block after editing installed `scenes/*.md` files. |
+| `pilot sync` | Re-sync the `GEMINI.md` and `~/.codex/AGENTS.md` scene blocks after editing installed `scenes/*.md` files. |
 | `pilot set <shortcut> <template>` | Save a template override in `profile.json`. Run it from the workspace for repository shortcuts. |
 | `pilot log [--lines <n>]` | Inspect structured runtime delivery events from `state/pilot.log`. |
-| `pilot hook --event <SessionStart\|PreInvocation\|Stop>` | Lifecycle Hook entrypoint invoked by the host agent runtime. |
+| `pilot hook [--host <agy\|codex>] --event <SessionStart\|PreInvocation\|UserPromptSubmit\|Stop>` | Lifecycle Hook entrypoint invoked by the host agent runtime (Antigravity or Codex CLI). |
 
 ---
 

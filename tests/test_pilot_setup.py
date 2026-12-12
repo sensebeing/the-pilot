@@ -89,18 +89,22 @@ if args[:2] == ["terminal", "list"]:
             else:
                 handle.write(json.dumps({"type": step_type, "content": "another step"}) + "\\n")
     worktree = os.environ.get("FAKE_WORKTREE_PATH", str(root / "ws"))
-    count = int(os.environ.get("FAKE_TERMINAL_COUNT", "1"))
-    terminals = [
-        {
-            "handle": "term_test" if index == 0 else f"term_test_{index}",
-            "agentIdentity": "antigravity",
-            "connected": True,
-            "writable": True,
-            "worktreePath": worktree,
-            "incarnationId": os.environ.get("FAKE_TERMINAL_INCARNATION", "agy-1"),
-        }
-        for index in range(count)
-    ]
+    if "FAKE_TERMINALS_JSON" in os.environ:
+        terminals = json.loads(os.environ["FAKE_TERMINALS_JSON"])
+    else:
+        count = int(os.environ.get("FAKE_TERMINAL_COUNT", "1"))
+        agent_identity = os.environ.get("FAKE_AGENT_IDENTITY", "antigravity")
+        terminals = [
+            {
+                "handle": "term_test" if index == 0 else f"term_test_{index}",
+                "agentIdentity": agent_identity,
+                "connected": True,
+                "writable": True,
+                "worktreePath": worktree,
+                "incarnationId": os.environ.get("FAKE_TERMINAL_INCARNATION", "agy-1"),
+            }
+            for index in range(count)
+        ]
     print(json.dumps({"ok": True, "result": {"terminals": terminals}}, ensure_ascii=False))
 elif args[:2] == ["terminal", "send"]:
     if os.environ.get("FAKE_REQUIRE_SAME_HOOK") == "1":
@@ -7899,8 +7903,14 @@ class GlobalGuidanceTest(unittest.TestCase):
         for path, original in self.guidance.items():
             text = path.read_text(encoding="utf-8")
             self.assertIn(original, text)
-            self.assertIn(profile_compiler.ORCHESTRATION_BEGIN, text)
-            self.assertIn(profile_compiler.ORCHESTRATION_END, text)
+            if path.name == "AGENTS.md":
+                self.assertIn(profile_compiler.GEMINI_BEGIN, text)
+                self.assertIn(profile_compiler.GEMINI_END, text)
+                self.assertIn(profile_compiler.SCENES_BEGIN, text)
+                self.assertNotIn(profile_compiler.ORCHESTRATION_BEGIN, text)
+            else:
+                self.assertIn(profile_compiler.ORCHESTRATION_BEGIN, text)
+                self.assertIn(profile_compiler.ORCHESTRATION_END, text)
             self.assertIn("Tier-1 主会话", text)
             self.assertIn("agy --dangerously-skip-permissions", text)
         report = json.loads(run_setup_default(self.root, "status").stdout)
@@ -7920,6 +7930,8 @@ class GlobalGuidanceTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn(profile_compiler.ORCHESTRATION_BEGIN, text)
             self.assertNotIn(profile_compiler.ORCHESTRATION_END, text)
+            self.assertNotIn(profile_compiler.GEMINI_BEGIN, text)
+            self.assertNotIn(profile_compiler.GEMINI_END, text)
             self.assertEqual(text, original)
 
     def test_worker_switch_refreshes_managed_blocks_without_drift(self) -> None:
@@ -8057,7 +8069,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         for path, original in self.guidance.items():
             text = path.read_text(encoding="utf-8")
             self.assertIn(original, text)
-            self.assertIn(expected_block, text)
+            if path.name == "AGENTS.md":
+                self.assertIn(expected_section, text)
+                self.assertIn(profile_compiler.GEMINI_BEGIN, text)
+                self.assertIn(profile_compiler.SCENES_BEGIN, text)
+            else:
+                self.assertIn(expected_block, text)
             for forbidden in ("agy-switch", "trustedWorkspaces", "magpie agy"):
                 self.assertNotIn(forbidden, text)
 
@@ -8087,8 +8104,13 @@ class GlobalGuidanceTest(unittest.TestCase):
 
     def strip_managed_blocks(self) -> None:
         for path in self.guidance:
+            stripper = (
+                profile_compiler.strip_codex_agents_md
+                if path.name == "AGENTS.md"
+                else profile_compiler.strip_orchestration_md
+            )
             path.write_text(
-                profile_compiler.strip_orchestration_md(path.read_text(encoding="utf-8")),
+                stripper(path.read_text(encoding="utf-8")),
                 encoding="utf-8",
             )
 
@@ -8205,10 +8227,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         for path, target in targets.items():
             self.assertTrue(path.is_symlink())
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
-            self.assertIn(
-                profile_compiler.ORCHESTRATION_BEGIN,
-                target.read_text(encoding="utf-8"),
+            expected_marker = (
+                profile_compiler.GEMINI_BEGIN
+                if path.name == "AGENTS.md"
+                else profile_compiler.ORCHESTRATION_BEGIN
             )
+            self.assertIn(expected_marker, target.read_text(encoding="utf-8"))
         result = run_setup_default(self.root, "uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         for path, target in targets.items():
@@ -8234,10 +8258,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         self.seed_guidance()
         apply_profile(self.root, self.gemini, "--preset", "recommended")
         for path in self.guidance:
-            self.assertIn(
-                profile_compiler.ORCHESTRATION_BEGIN,
-                path.read_text(encoding="utf-8"),
+            expected_marker = (
+                profile_compiler.GEMINI_BEGIN
+                if path.name == "AGENTS.md"
+                else profile_compiler.ORCHESTRATION_BEGIN
             )
+            self.assertIn(expected_marker, path.read_text(encoding="utf-8"))
         report = json.loads(run_setup(self.root, self.gemini, "status").stdout)
         self.assertEqual(report["drift"], [], report["drift"])
         result = run_setup(self.root, self.gemini, "uninstall")
@@ -8273,10 +8299,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         report = self.run_in_process_self_update()
         self.assertEqual(report["status"], "skipped_no_source", report)
         for path in self.guidance:
-            self.assertIn(
-                profile_compiler.ORCHESTRATION_BEGIN,
-                path.read_text(encoding="utf-8"),
+            expected_marker = (
+                profile_compiler.GEMINI_BEGIN
+                if path.name == "AGENTS.md"
+                else profile_compiler.ORCHESTRATION_BEGIN
             )
+            self.assertIn(expected_marker, path.read_text(encoding="utf-8"))
 
     def test_self_update_without_checkout_preserves_codex_coordinator(self) -> None:
         # Failure means self_update's synthetic apply Namespace omits
@@ -8289,8 +8317,14 @@ class GlobalGuidanceTest(unittest.TestCase):
         persisted = read_json(self.gemini / PROFILE_REL)
         self.assertEqual(persisted["orchestration"]["coordinator_agent"], "codex")
         expected_block = profile_compiler.render_orchestration_block(persisted)
+        expected_section = profile_compiler.render_orchestration_section(persisted)
         for path in self.guidance:
-            self.assertIn(expected_block, path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            if path.name == "AGENTS.md":
+                self.assertIn(profile_compiler.GEMINI_BEGIN, text)
+                self.assertIn(expected_section, text)
+            else:
+                self.assertIn(expected_block, text)
 
     def test_self_update_home_dir_is_not_a_guidance_root(self) -> None:
         # Failure means `self-update --home-dir` (documented as the skill-link
@@ -8304,10 +8338,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         report = self.run_in_process_self_update("--home-dir", str(skill_root))
         self.assertEqual(report["status"], "skipped_no_source", report)
         for path in self.guidance:
-            self.assertIn(
-                profile_compiler.ORCHESTRATION_BEGIN,
-                path.read_text(encoding="utf-8"),
+            expected_marker = (
+                profile_compiler.GEMINI_BEGIN
+                if path.name == "AGENTS.md"
+                else profile_compiler.ORCHESTRATION_BEGIN
             )
+            self.assertIn(expected_marker, path.read_text(encoding="utf-8"))
         self.assertFalse((skill_root / ".claude/CLAUDE.md").exists())
         self.assertFalse((skill_root / ".codex/AGENTS.md").exists())
 
@@ -8323,10 +8359,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in self.guidance:
-            self.assertIn(
-                profile_compiler.ORCHESTRATION_BEGIN,
-                path.read_text(encoding="utf-8"),
+            expected_marker = (
+                profile_compiler.GEMINI_BEGIN
+                if path.name == "AGENTS.md"
+                else profile_compiler.ORCHESTRATION_BEGIN
             )
+            self.assertIn(expected_marker, path.read_text(encoding="utf-8"))
         report = json.loads(run_setup_default(self.root, "status").stdout)
         self.assertEqual(report["drift"], [], report["drift"])
 
@@ -9048,6 +9086,989 @@ class LoopAndReReviewTest(unittest.TestCase):
             self.assertEqual(read_state(self.state, cid)["loop"]["wave"], 2)
         finally:
             os.chmod(self.state, 0o700)
+
+
+class CodexCompilerAndInstallerTest(unittest.TestCase):
+    """Codex AGENTS.md / hooks.json compilation, migration, drift, and sandbox isolation."""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.home = self.root / "home"
+        self.gemini = self.home / ".gemini"
+        self.codex = self.home / ".codex"
+        self.state = self.root / "state"
+        fake_orca(self.root)
+
+    def test_merge_and_strip_codex_agents_md_migrations_and_fail_closed(self) -> None:
+        # Failure means Codex AGENTS.md loses unmanaged user rules (such as
+        # PERSONAL_PILOT_SHORTCUTS), fails to upgrade THE_PILOT_ORCHESTRATION or
+        # a legacy unmarked heading to THE_PILOT_PROFILE, or silently merges ambiguous blocks.
+        profile = resolve_profile(load_default_profile(), preset="recommended")
+        bundle = compile_bundle(profile)
+        orch_block = profile_compiler.render_orchestration_block(profile)
+
+        # Fresh user prose + idempotent re-merge.
+        user_prose = (
+            "# Personal Codex Rules\n\n"
+            "<!-- BEGIN PERSONAL_PILOT_SHORTCUTS -->\nCustom user shortcuts.\n<!-- END PERSONAL_PILOT_SHORTCUTS -->\n"
+        )
+        merged = profile_compiler.merge_codex_agents_md(user_prose, bundle.gemini_block)
+        self.assertIn(user_prose.strip(), merged)
+        self.assertIn(profile_compiler.GEMINI_BEGIN, merged)
+        self.assertIn(profile_compiler.SCENES_BEGIN, merged)
+        self.assertEqual(profile_compiler.merge_codex_agents_md(merged, bundle.gemini_block), merged)
+
+        # In-place migration from THE_PILOT_ORCHESTRATION preserves surrounding prose.
+        pre_orch = (
+            "# Top Rules\n\n"
+            + orch_block
+            + "\n<!-- BEGIN PERSONAL_PILOT_SHORTCUTS -->\nKeep me.\n<!-- END PERSONAL_PILOT_SHORTCUTS -->\n"
+        )
+        upgraded = profile_compiler.merge_codex_agents_md(pre_orch, bundle.gemini_block)
+        self.assertIn("# Top Rules", upgraded)
+        self.assertIn("<!-- BEGIN PERSONAL_PILOT_SHORTCUTS -->\nKeep me.", upgraded)
+        self.assertIn(profile_compiler.GEMINI_BEGIN, upgraded)
+        self.assertNotIn(profile_compiler.ORCHESTRATION_BEGIN, upgraded)
+
+        # In-place migration from a single legacy unmarked orchestration heading.
+        legacy = (
+            "# Intro\n\n"
+            f"{profile_compiler.LEGACY_ORCHESTRATION_HEADING}AGY > Codex）\n\nOld text.\n\n"
+            "## Keep Section\n\nStill here.\n"
+        )
+        migrated = profile_compiler.merge_codex_agents_md(legacy, bundle.gemini_block)
+        self.assertIn("# Intro", migrated)
+        self.assertIn("## Keep Section\n\nStill here.", migrated)
+        self.assertNotIn("Old text.", migrated)
+        self.assertEqual(migrated.count(profile_compiler.LEGACY_ORCHESTRATION_HEADING), 1)
+
+        # Strip handles both profile and orchestration blocks and preserves user prose.
+        self.assertEqual(profile_compiler.strip_codex_agents_md(merged), user_prose)
+        self.assertEqual(
+            profile_compiler.strip_codex_agents_md(pre_orch),
+            "# Top Rules\n\n<!-- BEGIN PERSONAL_PILOT_SHORTCUTS -->\nKeep me.\n<!-- END PERSONAL_PILOT_SHORTCUTS -->\n",
+        )
+
+        # Fail closed when both blocks coexist, >1 legacy headings exist, or unmanaged scene markers exist.
+        both = bundle.gemini_block + "\n" + orch_block
+        with self.assertRaises(ValueError):
+            profile_compiler.merge_codex_agents_md(both, bundle.gemini_block)
+        with self.assertRaises(ValueError):
+            profile_compiler.strip_codex_agents_md(both)
+        dup_legacy = (
+            f"{profile_compiler.LEGACY_ORCHESTRATION_HEADING}A）\n\n1\n\n"
+            f"{profile_compiler.LEGACY_ORCHESTRATION_HEADING}B）\n\n2\n"
+        )
+        with self.assertRaises(ValueError):
+            profile_compiler.merge_codex_agents_md(dup_legacy, bundle.gemini_block)
+        unmanaged_scenes = (
+            orch_block + "\n" + profile_compiler.SCENES_BEGIN + "\nold\n" + profile_compiler.SCENES_END + "\n"
+        )
+        with self.assertRaises(ValueError):
+            profile_compiler.merge_codex_agents_md(unmanaged_scenes, bundle.gemini_block)
+
+    def test_merge_and_strip_codex_hooks_json_preserves_orca_trust_indices(self) -> None:
+        # Failure means Codex hooks.json reorders Orca's 0:0 hooks (invalidating
+        # Codex /hooks trust indices), registers unsupported events, or fails to
+        # strip pilot hooks cleanly without touching other hooks.
+        orca_prompt = {"hooks": [{"type": "command", "command": "/Users/test/.orca/agent-hooks/codex-hook.sh"}]}
+        orca_stop = {"hooks": [{"type": "command", "command": "/Users/test/.orca/agent-hooks/codex-hook.sh"}]}
+        orca_session = {"hooks": [{"type": "command", "command": "/Users/test/.orca/agent-hooks/codex-hook.sh"}]}
+        existing = {
+            "customTopLevel": True,
+            "hooks": {
+                "SessionStart": [orca_session],
+                "UserPromptSubmit": [orca_prompt],
+                "Stop": [orca_stop],
+            },
+        }
+        engine_a = str(self.root / "a/runtime.py")
+        engine_b = str(self.root / "b/runtime.py")
+
+        merged = profile_compiler.merge_codex_hooks_json(existing, engine_a)
+        self.assertTrue(merged["customTopLevel"])
+        self.assertEqual(set(merged["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop"})
+        self.assertEqual(merged["hooks"]["SessionStart"], [orca_session])
+        self.assertEqual(merged["hooks"]["UserPromptSubmit"][0], orca_prompt)
+        self.assertEqual(merged["hooks"]["Stop"][0], orca_stop)
+        self.assertEqual(len(merged["hooks"]["UserPromptSubmit"]), 2)
+        self.assertEqual(len(merged["hooks"]["Stop"]), 2)
+        self.assertTrue(
+            profile_compiler.is_codex_pilot_hook_command(
+                merged["hooks"]["UserPromptSubmit"][1]["hooks"][0]["command"]
+            )
+        )
+        self.assertFalse(
+            profile_compiler.is_codex_pilot_hook_command(orca_prompt["hooks"][0]["command"])
+        )
+        self.assertEqual(profile_compiler.has_codex_pilot_hooks(merged, engine_a), (True, True))
+        self.assertEqual(profile_compiler.has_codex_pilot_hooks(merged, engine_b), (True, False))
+
+        # Updating engine path + deduplicating duplicate pilot group preserves index 1.
+        with_dup = copy.deepcopy(merged)
+        with_dup["hooks"]["Stop"].append(copy.deepcopy(merged["hooks"]["Stop"][1]))
+        custom_after = {"hooks": [{"type": "command", "command": "/usr/local/bin/custom-hook"}]}
+        with_dup["hooks"]["Stop"].append(custom_after)
+        updated = profile_compiler.merge_codex_hooks_json(with_dup, engine_b)
+        self.assertEqual(updated["hooks"]["Stop"][0], orca_stop)
+        self.assertEqual(updated["hooks"]["Stop"][2], custom_after)
+        self.assertIn(shlex.quote(str(Path(engine_b).resolve())), updated["hooks"]["Stop"][1]["hooks"][0]["command"])
+        self.assertEqual(profile_compiler.has_codex_pilot_hooks(updated, engine_b), (True, True))
+
+        # Stripping removes pilot groups (and pilot entries in mixed groups) while preserving others.
+        mixed = {
+            "hooks": {
+                "UserPromptSubmit": [
+                    {"hooks": [orca_prompt["hooks"][0], merged["hooks"]["UserPromptSubmit"][1]["hooks"][0]]}
+                ],
+                "Stop": [merged["hooks"]["Stop"][1]],
+            }
+        }
+        stripped_mixed = profile_compiler.strip_codex_hooks_json(mixed)
+        self.assertEqual(stripped_mixed["hooks"]["UserPromptSubmit"], [orca_prompt])
+        self.assertNotIn("Stop", stripped_mixed["hooks"])
+        stripped_full = profile_compiler.strip_codex_hooks_json(merged)
+        self.assertEqual(stripped_full, existing)
+
+    def test_installer_codex_lifecycle_symmetry_trust_boundary_and_sandbox_isolation(self) -> None:
+        # Failure means installer creates a missing ~/.codex directory, edits
+        # ~/.codex/config.toml, reports Codex /hooks trust state as drift, or
+        # leaks redirected --gemini-dir installs into real $HOME/.codex.
+        self.home.mkdir(parents=True, exist_ok=True)
+        # 1. Missing ~/.codex is never created.
+        apply_no_codex = json.loads(run_setup_default(self.root, "apply", "--preset", "recommended").stdout)
+        self.assertFalse(self.codex.exists())
+        self.assertNotIn("codex_hooks", apply_no_codex)
+        self.assertFalse(any("/hooks" in w for w in apply_no_codex["warnings"]))
+
+        # 2. Existing ~/.codex with Orca hooks and untouched config.toml.
+        self.codex.mkdir(parents=True, exist_ok=True)
+        config_toml = self.codex / "config.toml"
+        original_toml = 'model = "gpt-5.4"\n[features]\ncodex_hooks = true\n'
+        config_toml.write_text(original_toml, encoding="utf-8")
+        orca_hooks = {
+            "hooks": {
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": "/opt/orca/codex-hook.sh"}]}
+                ],
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "/opt/orca/codex-hook.sh"}]}
+                ],
+            }
+        }
+        codex_hooks_path = self.codex / "hooks.json"
+        write_json(codex_hooks_path, orca_hooks)
+        # Seed pre-existing AGENTS.md with user prose to verify creation/update preservation.
+        codex_agents_path = self.codex / "AGENTS.md"
+        user_agents = "# User Codex Rules\n\nKeep personal guidance.\n"
+        codex_agents_path.write_text(user_agents, encoding="utf-8")
+
+        first_apply = json.loads(run_setup_default(self.root, "apply", "--upgrade").stdout)
+        self.assertEqual(first_apply["codex_hooks"], str(codex_hooks_path.resolve()))
+        self.assertTrue(any("/hooks" in w for w in first_apply["warnings"]), first_apply["warnings"])
+        self.assertEqual(config_toml.read_text(encoding="utf-8"), original_toml)
+
+        hooks_after = read_json(codex_hooks_path)
+        self.assertEqual(hooks_after["hooks"]["UserPromptSubmit"][0], orca_hooks["hooks"]["UserPromptSubmit"][0])
+        self.assertEqual(hooks_after["hooks"]["Stop"][0], orca_hooks["hooks"]["Stop"][0])
+        self.assertEqual(len(hooks_after["hooks"]["UserPromptSubmit"]), 2)
+        self.assertEqual(len(hooks_after["hooks"]["Stop"]), 2)
+        self.assertIn(profile_compiler.GEMINI_BEGIN, codex_agents_path.read_text(encoding="utf-8"))
+        self.assertIn(user_agents, codex_agents_path.read_text(encoding="utf-8"))
+
+        # Second apply is idempotent and does not repeat the /hooks warning.
+        second_apply = json.loads(run_setup_default(self.root, "apply", "--upgrade").stdout)
+        self.assertFalse(any("/hooks" in w for w in second_apply["warnings"]), second_apply["warnings"])
+
+        # Probe & status report codex_hooks with zero drift even with no [hooks.state] in config.toml.
+        probe_report = json.loads(run_setup_default(self.root, "probe").stdout)
+        self.assertTrue(probe_report["installed"]["codex_hooks"])
+        status_report = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertEqual(status_report["drift"], [], status_report["drift"])
+        self.assertEqual(
+            status_report["codex_hooks"],
+            {"path": str(codex_hooks_path.resolve()), "installed": True, "up_to_date": True},
+        )
+
+        # Redirected --gemini-dir sandbox never touches $HOME/.codex.
+        sandbox = self.root / "sandbox-gemini"
+        agents_snapshot = codex_agents_path.read_bytes()
+        hooks_snapshot = codex_hooks_path.read_bytes()
+        apply_profile(self.root, sandbox, "--preset", "recommended")
+        run_setup(self.root, sandbox, "uninstall")
+        self.assertEqual(codex_agents_path.read_bytes(), agents_snapshot)
+        self.assertEqual(codex_hooks_path.read_bytes(), hooks_snapshot)
+
+        # Tampering hooks.json shows up as drift and apply --upgrade repairs it.
+        write_json(codex_hooks_path, orca_hooks)
+        drift_report = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertFalse(drift_report["codex_hooks"]["installed"])
+        self.assertTrue(any(".codex/hooks.json" in item for item in drift_report["drift"]), drift_report["drift"])
+        run_setup_default(self.root, "apply", "--upgrade")
+        self.assertEqual(json.loads(run_setup_default(self.root, "status").stdout)["drift"], [])
+
+        # Uninstall strips AGENTS.md block and pilot hooks while preserving Orca hooks and config.toml.
+        uninstall_report = json.loads(run_setup_default(self.root, "uninstall").stdout)
+        self.assertIn(".codex/AGENTS.md:managed-block", uninstall_report["removed"])
+        self.assertIn(".codex/hooks.json:the-pilot", uninstall_report["removed"])
+        self.assertEqual(codex_agents_path.read_text(encoding="utf-8"), user_agents)
+        self.assertEqual(read_json(codex_hooks_path), orca_hooks)
+        self.assertEqual(config_toml.read_text(encoding="utf-8"), original_toml)
+
+
+class CodexHostRuntimeTest(unittest.TestCase):
+    """End-to-end runtime contracts for Codex CLI (`--host codex`) hooks and sync."""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.gemini = self.root / "gemini"
+        self.state = self.root / "state"
+        self.workspace = self.root / "ws"
+        self.osc_target = self.root / "codex-osc.log"
+        write_json(self.workspace / ".pilot/project.json", PROJECT)
+        fake_orca(self.root)
+        apply_profile(self.root, self.gemini, "--preset", "recommended")
+
+    def write_rollout(self, name: str, records: list[dict]) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records),
+            encoding="utf-8",
+        )
+        return path
+
+    def codex_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "THE_PILOT_OSC_TARGET": str(self.osc_target),
+            "FAKE_AGENT_IDENTITY": "codex",
+            "FAKE_WORKTREE_PATH": str(self.workspace),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def prompt_hook(
+        self,
+        session_id: str,
+        prompt: str,
+        rollout: Path,
+        *,
+        turn_id: str = "turn-1",
+        cwd: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        body = {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "transcript_path": str(rollout),
+            "cwd": str(cwd or self.workspace),
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": prompt,
+        }
+        return run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--host",
+            "codex",
+            "--event",
+            "UserPromptSubmit",
+            stdin=json.dumps(body, ensure_ascii=False),
+            extra_env=self.codex_env(extra_env),
+        )
+
+    def stop_hook(
+        self,
+        session_id: str,
+        rollout: Path,
+        *,
+        turn_id: str = "turn-1",
+        stop_hook_active: bool = False,
+        last_assistant_message: str = "",
+        cwd: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        body = {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "transcript_path": str(rollout),
+            "cwd": str(cwd or self.workspace),
+            "hook_event_name": "Stop",
+            "stop_hook_active": stop_hook_active,
+            "last_assistant_message": last_assistant_message,
+        }
+        return run_engine(
+            self.root,
+            self.gemini,
+            self.state,
+            "hook",
+            "--host",
+            "codex",
+            "--event",
+            "Stop",
+            stdin=json.dumps(body, ensure_ascii=False),
+            extra_env=self.codex_env(extra_env),
+        )
+
+    def additional_context(self, result: subprocess.CompletedProcess) -> str:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        if not data:
+            return ""
+        self.assertNotIn("injectSteps", data)
+        output = data["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+        return str(output["additionalContext"])
+
+    def test_codex_prompt_entry_shortcuts_overlay_controls_turn1_complete_and_zero_osc(self) -> None:
+        # Failure means Codex UserPromptSubmit breaks shortcut/overlay/control
+        # expansion, uses AGY injectSteps format, treats a minimal Turn-1 rollout
+        # as incomplete, emits AGY OSC frames, or accepts unsupported events.
+        cid = "codex-prompt-1"
+        minimal_rollout = self.write_rollout(
+            "turn1.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": cid}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"type": "turn_context", "payload": {"turn_id": "t1"}},
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md bootstrap"}],
+                    },
+                },
+            ],
+        )
+
+        # Universal entry shortcut + workspace .pilot/project.json overlay via cwd.
+        r_ctx = self.additional_context(self.prompt_hook(cid, "r auth", minimal_rollout, turn_id="t1"))
+        self.assertIn("【Pilot 启动口令 `r` 展开】", r_ctx)
+        self.assertIn("auth", r_ctx)
+
+        fb_ctx = self.additional_context(self.prompt_hook(cid, ",fb 42", minimal_rollout, turn_id="t2"))
+        self.assertIn("【Pilot 快捷命令 `,fb` 展开】", fb_ctx)
+        self.assertIn("42", fb_ctx)
+
+        # Control commands: ,mode, ,worker, ,rr, ,loop.
+        mode_ctx = self.additional_context(self.prompt_hook(cid, ",mode confirm", minimal_rollout, turn_id="t3"))
+        self.assertIn("`confirm`", mode_ctx)
+        worker_ctx = self.additional_context(self.prompt_hook(cid, ",worker codex", minimal_rollout, turn_id="t4"))
+        self.assertIn("--agent codex", worker_ctx)
+        loop_ctx = self.additional_context(self.prompt_hook(cid, ",loop 2 检查架构", minimal_rollout, turn_id="t5"))
+        self.assertIn("第 1/2 波", loop_ctx)
+        rr_ctx = self.additional_context(self.prompt_hook(cid, ",rr 边界", minimal_rollout, turn_id="t6"))
+        self.assertIn("单波次主题复审", rr_ctx)
+        self.assertNotIn("loop", read_state(self.state, cid))
+
+        # Minimal Turn-1 rollout is complete=True so no incomplete warning is logged
+        # and `,pilot recover` works on a corrupt session file.
+        log_text = (self.state / "pilot.log").read_text(encoding="utf-8")
+        self.assertNotIn("pre_invocation_transcript_incomplete", log_text)
+        state_path(self.state, cid).write_text("{corrupt", encoding="utf-8")
+        rec_ctx = self.additional_context(self.prompt_hook(cid, ",pilot recover", minimal_rollout, turn_id="t7"))
+        self.assertIn("会话状态已恢复", rec_ctx)
+
+        # Codex never writes OSC 7501.
+        self.assertFalse(self.osc_target.exists())
+
+        # Unsupported events fail closed on host=codex.
+        for bad_event in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"):
+            bad = run_engine(
+                self.root,
+                self.gemini,
+                self.state,
+                "hook",
+                "--host",
+                "codex",
+                "--event",
+                bad_event,
+                stdin="{}",
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(json.loads(bad.stderr)["error"], "unsupported_event")
+
+    def test_codex_stop_delivery_confirm_delivery_and_pause_prefill(self) -> None:
+        # Failure means Codex Stop sends to an antigravity terminal instead of
+        # codex, emits OSC 7501, fails to verify delivery on Codex rollout, or
+        # presses Enter on gate=pause / confirm mode.
+        cid = "codex-delivery-1"
+        prompt_text = "进入下一阶段收敛"
+        mixed_terminals = json.dumps(
+            [
+                {
+                    "handle": "term_agy",
+                    "agentIdentity": "antigravity",
+                    "connected": True,
+                    "writable": True,
+                    "worktreePath": str(self.workspace),
+                    "incarnationId": "agy-1",
+                },
+                {
+                    "handle": "term_codex",
+                    "agentIdentity": "codex",
+                    "connected": True,
+                    "writable": True,
+                    "worktreePath": str(self.workspace),
+                    "incarnationId": "codex-1",
+                },
+            ]
+        )
+        turn1_rollout = self.write_rollout(
+            "delivery.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": cid}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            ],
+        )
+        self.additional_context(
+            self.prompt_hook(cid, "开始", turn1_rollout, turn_id="t1")
+        )
+        tag = f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "1": "{prompt_text}", "2": "备选"}} -->'
+        self.write_rollout(
+            "delivery.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": cid}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "开始", "turn_id": "t1"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "开始"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": f"完成分析。\n{tag}"}],
+                    },
+                },
+            ],
+        )
+        prompt_receipt = json.dumps(
+            {
+                "requestId": "req-codex-1",
+                "observation": "supported",
+                "stages": ["submitted"],
+                "processIncarnation": "codex-1",
+            }
+        )
+        stop_res = self.stop_hook(
+            cid,
+            turn1_rollout,
+            turn_id="t1",
+            extra_env={
+                "FAKE_TERMINALS_JSON": mixed_terminals,
+                "FAKE_SEND_PROMPT": prompt_receipt,
+                "THE_PILOT_CONFIRM_TIMEOUT_MS": "600",
+                "THE_PILOT_STOP_EXIT_TIMEOUT_MS": "300",
+            },
+        )
+        self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+        self.assertEqual(json.loads(stop_res.stdout), {})
+        sends = send_calls(self.root)
+        self.assertEqual(len(sends), 1)
+        self.assertIn("term_codex", sends[0])
+        self.assertIn("--enter", sends[0])
+        self.assertIn(prompt_text, sends[0])
+
+        # Append the new Codex UserMessage to rollout so confirm-delivery --host codex verifies it.
+        with turn1_rollout.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "turn_id": "t2",
+                            "item": {
+                                "type": "UserMessage",
+                                "content": [{"type": "text", "text": prompt_text}],
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not read_state(self.state, cid).get("delivery_request_id"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(read_state(self.state, cid).get("delivery_request_id"), "")
+        self.assertIn('"event": "auto_submitted"', (self.state / "pilot.log").read_text(encoding="utf-8"))
+        self.assertFalse(self.osc_target.exists())
+
+        # gate=pause prefills without --enter and stores candidates for `,2` expansion.
+        cid2 = "codex-pause-1"
+        pause_rollout = self.write_rollout(
+            "pause.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": cid2}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "设计方案"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "pause", "1": "按主推实施", "2": "只先做阶段一"} -->',
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        sends_before = len(send_calls(self.root))
+        pause_res = self.stop_hook(
+            cid2, pause_rollout, turn_id="t1", extra_env={"FAKE_TERMINALS_JSON": mixed_terminals}
+        )
+        self.assertEqual(pause_res.returncode, 0, pause_res.stderr)
+        self.assertEqual(json.loads(pause_res.stdout), {})
+        new_sends = send_calls(self.root)[sends_before:]
+        self.assertEqual(len(new_sends), 1)
+        self.assertIn("term_codex", new_sends[0])
+        self.assertNotIn("--enter", new_sends[0])
+
+        cand2 = self.additional_context(self.prompt_hook(cid2, ",2 补充单测", pause_rollout, turn_id="t2"))
+        self.assertIn("只先做阶段一", cand2)
+        self.assertIn("补充单测", cand2)
+        self.assertFalse(self.osc_target.exists())
+
+    def test_codex_stop_question_gates_dangling_colon_abort_and_worker_silence(self) -> None:
+        # Failure means Codex Stop submits behind unsettled sync/async questions,
+        # fails to block once on a dangling colon, ignores stop_hook_active or
+        # turn_aborted, or interferes with a dispatched Codex worker.
+        # 1. Async question blocks suggestions.
+        async_rollout = self.write_rollout(
+            "async-q.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-async"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "讨论"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "request_user_input_async",
+                        "arguments": json.dumps({"questions": [{"question": "A?"}]}),
+                        "call_id": "c_async",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": "c_async", "output": '{"queued": true}'},
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        sends_before = len(send_calls(self.root))
+        self.assertEqual(json.loads(self.stop_hook("q-async", async_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        # 2. Unsettled sync request_user_input blocks; settled (even out-of-order call_id) passes.
+        unsettled_rollout = self.write_rollout(
+            "sync-q-open.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-sync-open"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "澄清"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "request_user_input",
+                        "arguments": json.dumps({"questions": [{"question": "Q1?"}]}),
+                        "call_id": "c_open",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("q-sync-open", unsettled_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        settled_rollout = self.write_rollout(
+            "sync-q-done.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-sync-done"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "澄清"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": "{}",
+                        "call_id": "c_other",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "request_user_input",
+                        "arguments": json.dumps({"questions": [{"question": "Q1?"}]}),
+                        "call_id": "c_q",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "c_q",
+                        "output": json.dumps({"answers": {"q1": {"answers": ["选项 A"]}}}),
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": "c_other", "output": "ok"},
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '已收到回答。\n<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "按确认方案推进"} -->',
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("q-sync-done", settled_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before + 1)
+        self.assertIn("按确认方案推进", send_calls(self.root)[-1])
+
+        # 3. Dangling colon blocks once with decision="block", then stops when stop_hook_active=True.
+        colon_rollout = self.write_rollout(
+            "colon.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-colon"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "设计"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "请确认以下两个问题："}],
+                    },
+                },
+            ],
+        )
+        first_colon = json.loads(self.stop_hook("q-colon", colon_rollout, stop_hook_active=False).stdout)
+        self.assertEqual(first_colon["decision"], "block")
+        self.assertIn("冒号引导语", first_colon["reason"])
+        second_colon = json.loads(self.stop_hook("q-colon", colon_rollout, stop_hook_active=True).stdout)
+        self.assertEqual(second_colon, {})
+
+        # 4. turn_aborted returns {} without sending.
+        sends_before = len(send_calls(self.root))
+        aborted_rollout = self.write_rollout(
+            "aborted.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-abort"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "执行"}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
+                            }
+                        ],
+                    },
+                },
+                {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "t1"}},
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("q-abort", aborted_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        # 5. Dispatched Codex worker is ignored via ORCA_DISPATCH_ID or preamble.
+        worker_rollout = self.write_rollout(
+            "worker.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-worker"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "UserMessage",
+                            "content": [{"type": "text", "text": "Your task ID is: task_123456\nDo work."}],
+                        },
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        self.assertEqual(
+            self.additional_context(
+                self.prompt_hook("q-worker", "r auth", worker_rollout, extra_env={"ORCA_DISPATCH_ID": "ctx_123456"})
+            ),
+            "",
+        )
+        self.assertEqual(json.loads(self.stop_hook("q-worker", worker_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+    def test_codex_missed_prompt_catchup_and_loop_compaction_reinjection(self) -> None:
+        # Failure means Codex Stop catch-up after multi-step Turn 1 miscounts
+        # user turns (falsely disarming ,loop) or ignores compacted/ContextCompaction.
+        cid = "codex-loop-1"
+        rollout = self.write_rollout(
+            "loop.jsonl",
+            [{"type": "session_meta", "payload": {"id": cid}}],
+        )
+        # Turn 1: arm `,loop 3 目标` via UserPromptSubmit (ordinal 0).
+        start_ctx = self.additional_context(self.prompt_hook(cid, ",loop 3 目标", rollout, turn_id="t1"))
+        self.assertIn("第 1/3 波", start_ctx)
+
+        # Turn 1 completes with multiple tool calls + assistant message proposing loop:next.
+        next_prompt = "开启第 2 波全量复审"
+        records = [
+            {"type": "session_meta", "payload": {"id": cid}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": ",loop 3 目标"}]},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "name": "exec_command", "arguments": "{}", "call_id": "c1"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "name": "exec_command", "arguments": "{}", "call_id": "c2"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c2", "output": "ok"},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "{next_prompt}"}} -->',
+                        }
+                    ],
+                },
+            },
+        ]
+        self.write_rollout("loop.jsonl", records)
+        self.assertEqual(json.loads(self.stop_hook(cid, rollout, turn_id="t1").stdout), {})
+
+        # Turn 2: simulate MISSED UserPromptSubmit; Turn 2 Stop sees ordinal 1 (`next_prompt`).
+        records.extend(
+            [
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t2",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": next_prompt}]},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": '<!-- pilot: {"scene": "NONE"} -->'}],
+                    },
+                },
+            ]
+        )
+        self.write_rollout("loop.jsonl", records)
+        self.assertEqual(json.loads(self.stop_hook(cid, rollout, turn_id="t2").stdout), {})
+        state_after_catchup = read_state(self.state, cid)
+        self.assertEqual(state_after_catchup["loop"]["wave"], 2)
+
+        # Turn 3 after Codex compaction (`compacted` / `ContextCompaction`) re-injects <pilot_loop_context>.
+        records.append({"type": "compacted", "payload": {}})
+        records.append(
+            {
+                "type": "event_msg",
+                "payload": {"type": "item_completed", "turn_id": "t2", "item": {"type": "ContextCompaction"}},
+            }
+        )
+        self.write_rollout("loop.jsonl", records)
+        compacted_ctx = self.additional_context(self.prompt_hook(cid, "继续第 2 波", rollout, turn_id="t3"))
+        self.assertIn("<pilot_loop_context>", compacted_ctx)
+        self.assertIn("第 2/3 波", compacted_ctx)
+
+    def test_pilot_sync_worker_switch_and_reexec_preserve_codex_host(self) -> None:
+        # Failure means `pilot sync` / `,worker` drifts `~/.codex/AGENTS.md`, or
+        # hot-sync re-exec drops `--host codex` on a Codex hook.
+        home = self.root / "home"
+        default_gemini = home / ".gemini"
+        codex_dir = home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        agents_path = codex_dir / "AGENTS.md"
+        agents_path.write_text("# Codex User Header\n", encoding="utf-8")
+        self.assertEqual(run_setup_default(self.root, "apply", "--preset", "recommended").returncode, 0)
+
+        # Edit an installed scene and run `pilot sync`: both GEMINI.md and AGENTS.md update.
+        scene_file = default_gemini / SCENES_REL / "01-plan-and-orchestrate.md"
+        scene_file.write_text(
+            scene_file.read_text(encoding="utf-8") + "\n- Custom Codex sync marker.\n",
+            encoding="utf-8",
+        )
+        sync_res = run_default_engine(self.root, default_gemini, self.state, "sync")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        self.assertIn("Custom Codex sync marker.", (default_gemini / GEMINI_REL).read_text(encoding="utf-8"))
+        self.assertIn("Custom Codex sync marker.", agents_path.read_text(encoding="utf-8"))
+
+        # Re-apply to restore canonical scene, then run `,worker codex` and verify zero drift.
+        self.assertEqual(run_setup_default(self.root, "apply", "--upgrade").returncode, 0)
+        worker_res = run_default_engine(self.root, default_gemini, self.state, "worker", "codex", "--json")
+        self.assertEqual(worker_res.returncode, 0, worker_res.stderr)
+        self.assertIn("Orca Orchestration：Codex > Claude Code", agents_path.read_text(encoding="utf-8"))
+        status_report = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertEqual(status_report["drift"], [], status_report["drift"])
+
+        # Verify `_sync_and_maybe_reexec` passes `--host codex` when re-executing updated runtime.py.
+        engine = self.gemini / ENGINE_REL
+        child = self.root / "codex-reexec-child.py"
+        argv_log = self.root / "reexec-argv.json"
+        child.write_text(
+            engine.read_text(encoding="utf-8").replace(
+                "    raise SystemExit(main())",
+                f"    Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "    raise SystemExit(main())",
+            ),
+            encoding="utf-8",
+        )
+        shim = self.root / "pilot-reexec-shim.py"
+        shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, shutil\n"
+            f"shutil.copyfile({str(child)!r}, pathlib.Path(os.environ['THE_PILOT_GEMINI_DIR']) / 'config/the-pilot/runtime.py')\n"
+            "print('{\"local_source_status\":\"updated\"}')\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        rollout = self.write_rollout(
+            "reexec.jsonl",
+            [{"type": "session_meta", "payload": {"id": "codex-reexec"}}],
+        )
+        reexec_res = self.prompt_hook(
+            "codex-reexec",
+            "r auth",
+            rollout,
+            turn_id="t1",
+            extra_env={"THE_PILOT_BIN": str(shim)},
+        )
+        self.assertIn("【Pilot 启动口令 `r` 展开】", self.additional_context(reexec_res))
+        reexec_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        self.assertEqual(reexec_argv, ["hook", "--event", "UserPromptSubmit", "--host", "codex"])
 
 
 if __name__ == "__main__":

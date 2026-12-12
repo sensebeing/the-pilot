@@ -36,6 +36,9 @@ from .profile import (
     validate_profile,
 )
 from .defaults import (
+    CLAUDE_GUIDANCE_SUBPATH,
+    CODEX_AGENTS_SUBPATH,
+    CODEX_HOOKS_SUBPATH,
     DEFAULT_SPECS,
     DELIVER_STRATEGIES,
     ENGINE_NAME,
@@ -52,7 +55,6 @@ from .defaults import (
 
 GEMINI_MD_SUBPATH = Path("config") / "GEMINI.md"
 HOOKS_SUBPATH = Path("config") / "hooks.json"
-GLOBAL_GUIDANCE_SUBPATHS = (Path(".claude") / "CLAUDE.md", Path(".codex") / "AGENTS.md")
 ZSH_ENV_SUBPATH = Path(".zshenv")
 SHELL_ENV_SUBPATHS = (ZSH_ENV_SUBPATH, Path(".bash_profile"), Path(".bashrc"), Path(".profile"))
 SCENES_SUBDIR = "scenes"
@@ -263,6 +265,28 @@ def probe(args: argparse.Namespace) -> dict[str, Any]:
     }
     if hooks_error:
         report["hooks_error"] = hooks_error
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is not None:
+        codex_hooks_path = codex_dir / CODEX_HOOKS_SUBPATH.name
+        codex_hooks_installed = False
+        codex_hooks_error = ""
+        try:
+            if codex_hooks_path.is_file():
+                existing_codex_hooks = read_json_object(
+                    codex_hooks_path, CODEX_HOOKS_SUBPATH.as_posix()
+                ) or {}
+                codex_hooks_installed, _ = profile_compiler.has_codex_pilot_hooks(
+                    existing_codex_hooks, str(engine_path)
+                )
+            elif codex_hooks_path.is_symlink() or codex_hooks_path.exists():
+                raise SetupError(
+                    f"{CODEX_HOOKS_SUBPATH.as_posix()} 必须是普通文件或指向普通文件的符号链接"
+                )
+        except (SetupError, ValueError) as exc:
+            codex_hooks_error = str(exc)
+        report["installed"]["codex_hooks"] = codex_hooks_installed
+        if codex_hooks_error:
+            report["codex_hooks_error"] = codex_hooks_error
     try:
         installed_profile = read_json_object(profile_path, "profile.json")
     except SetupError as exc:
@@ -338,7 +362,8 @@ def _apply_unlocked(args: argparse.Namespace) -> dict[str, Any]:
 
     merged_gemini = profile_compiler.merge_gemini_md(current_gemini, bundle.gemini_block)
     merged_hooks = profile_compiler.merge_hooks_json(hooks, str(engine_path))
-    global_guidance = _merged_global_guidance(bundle.profile_json, gemini_dir)
+    global_guidance = _merged_global_guidance(bundle, gemini_dir)
+    codex_hooks_plan = _merged_codex_hooks(gemini_dir, engine_path)
     shell_env = _merged_shell_env(gemini_dir)
     stale_scenes = [
         name
@@ -357,7 +382,23 @@ def _apply_unlocked(args: argparse.Namespace) -> dict[str, Any]:
     if merged_hooks != hooks or not hooks_path.is_file():
         atomic_write_text(hooks_path, json_text(merged_hooks))
     for guidance_path, guidance_text in global_guidance:
-        atomic_write_user_file(guidance_path, guidance_text)
+        if guidance_path.is_file():
+            atomic_write_user_file(guidance_path, guidance_text)
+        else:
+            atomic_write_text(guidance_path, guidance_text)
+    warnings = missing_cli_warnings(bundle.profile_json)
+    codex_hooks_written = ""
+    if codex_hooks_plan is not None:
+        codex_hooks_path, codex_hooks_text, codex_hooks_changed = codex_hooks_plan
+        codex_hooks_written = str(codex_hooks_path)
+        if codex_hooks_changed:
+            if codex_hooks_path.is_file():
+                atomic_write_user_file(codex_hooks_path, codex_hooks_text)
+            else:
+                atomic_write_text(codex_hooks_path, codex_hooks_text)
+            warnings.append(
+                "已写入 ~/.codex/hooks.json 中的 Turn Pilot Hook；请在 Codex 中执行一次 `/hooks` 完成信任授权"
+            )
     for path, text in shell_env:
         if path.name == ZSH_ENV_SUBPATH.name and not path.exists() and not path.is_symlink():
             atomic_write_text(path, text, mode=0o600)
@@ -368,7 +409,7 @@ def _apply_unlocked(args: argparse.Namespace) -> dict[str, Any]:
 
     _migrate_legacy_install(gemini_dir)
 
-    return {
+    result: dict[str, Any] = {
         "gemini_dir": str(gemini_dir),
         "preset": preset or "installed-profile",
         "mode": bundle.profile_json["pilot"]["mode"],
@@ -388,8 +429,11 @@ def _apply_unlocked(args: argparse.Namespace) -> dict[str, Any]:
         "global_guidance": [str(path) for path, _ in global_guidance],
         "shell_env": [str(path) for path, _ in shell_env],
         "preserved": [],
-        "warnings": missing_cli_warnings(bundle.profile_json),
+        "warnings": warnings,
     }
+    if codex_hooks_written:
+        result["codex_hooks"] = codex_hooks_written
+    return result
 
 
 def _installed_path(gemini_dir: Path, name: str) -> Path:
@@ -496,75 +540,205 @@ def _shell_env_drift(gemini_dir: Path, *, installed: bool) -> list[str]:
     return drift
 
 
+def _codex_host_dir(gemini_dir: Path) -> Path | None:
+    """Return ``$HOME/.codex`` only for the default install when it already exists."""
+    home_dir = default_install_home(gemini_dir)
+    if home_dir is None:
+        return None
+    codex_dir = home_dir / ".codex"
+    return codex_dir if codex_dir.is_dir() else None
+
+
 def _merged_global_guidance(
-    profile: dict[str, Any], gemini_dir: Path
+    bundle: profile_compiler.CompiledBundle, gemini_dir: Path
 ) -> list[tuple[Path, str]]:
-    """Render the managed orchestration block into existing agent files."""
+    """Render managed blocks into Claude CLAUDE.md and existing-dir Codex AGENTS.md."""
     home_dir = default_install_home(gemini_dir)
     if home_dir is None:
         return []
-    block = profile_compiler.render_orchestration_block(profile)
     merged_documents: list[tuple[Path, str]] = []
-    for subpath in GLOBAL_GUIDANCE_SUBPATHS:
-        path = home_dir / subpath
-        if not path.is_file():
-            continue
-        existing = read_text(path)
+    claude_path = home_dir / CLAUDE_GUIDANCE_SUBPATH
+    if claude_path.is_file():
+        block = profile_compiler.render_orchestration_block(bundle.profile_json)
+        existing = read_text(claude_path)
         try:
             merged = profile_compiler.merge_orchestration_md(existing, block)
         except ValueError as exc:
-            raise SetupError(f"{subpath.as_posix()} 托管块异常：{exc}") from exc
+            raise SetupError(f"{CLAUDE_GUIDANCE_SUBPATH.as_posix()} 托管块异常：{exc}") from exc
         if merged != existing:
-            merged_documents.append((path, merged))
+            merged_documents.append((claude_path, merged))
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is not None:
+        codex_path = home_dir / CODEX_AGENTS_SUBPATH
+        if codex_path.is_file():
+            existing = read_text(codex_path)
+        elif codex_path.is_symlink() or codex_path.exists():
+            raise SetupError(
+                f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：必须是普通文件或指向普通文件的符号链接"
+            )
+        else:
+            existing = ""
+        try:
+            merged = profile_compiler.merge_codex_agents_md(existing, bundle.gemini_block)
+        except ValueError as exc:
+            raise SetupError(f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：{exc}") from exc
+        if merged != existing or not codex_path.is_file():
+            merged_documents.append((codex_path, merged))
     return merged_documents
 
 
 def _stripped_global_guidance(
     gemini_dir: Path,
 ) -> tuple[list[tuple[Path, str]], list[str]]:
-    """Remove the managed orchestration block from existing agent files."""
+    """Remove managed blocks from Claude CLAUDE.md and Codex AGENTS.md."""
     home_dir = default_install_home(gemini_dir)
     if home_dir is None:
         return [], []
     removals: list[tuple[Path, str]] = []
     removed: list[str] = []
-    for subpath in GLOBAL_GUIDANCE_SUBPATHS:
-        path = home_dir / subpath
-        if not path.is_file():
-            continue
-        existing = read_text(path)
+    claude_path = home_dir / CLAUDE_GUIDANCE_SUBPATH
+    if claude_path.is_file():
+        existing = read_text(claude_path)
         try:
             stripped = profile_compiler.strip_orchestration_md(existing)
         except ValueError as exc:
-            raise SetupError(f"{subpath.as_posix()} 托管块异常：{exc}") from exc
+            raise SetupError(f"{CLAUDE_GUIDANCE_SUBPATH.as_posix()} 托管块异常：{exc}") from exc
         if stripped != existing:
-            removals.append((path, stripped))
-            removed.append(f"{subpath.as_posix()}:managed-block")
+            removals.append((claude_path, stripped))
+            removed.append(f"{CLAUDE_GUIDANCE_SUBPATH.as_posix()}:managed-block")
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is not None:
+        codex_path = home_dir / CODEX_AGENTS_SUBPATH
+        if codex_path.is_file():
+            existing = read_text(codex_path)
+            try:
+                stripped = profile_compiler.strip_codex_agents_md(existing)
+            except ValueError as exc:
+                raise SetupError(f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：{exc}") from exc
+            if stripped != existing:
+                removals.append((codex_path, stripped))
+                removed.append(f"{CODEX_AGENTS_SUBPATH.as_posix()}:managed-block")
+        elif codex_path.is_symlink() or codex_path.exists():
+            raise SetupError(
+                f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：必须是普通文件或指向普通文件的符号链接"
+            )
     return removals, removed
 
 
 def _global_guidance_drift(
-    profile: dict[str, Any], gemini_dir: Path
+    bundle: profile_compiler.CompiledBundle, gemini_dir: Path
 ) -> list[str]:
-    """Report agent files whose managed orchestration block is stale."""
+    """Report agent files whose managed block is missing, malformed, or stale."""
     home_dir = default_install_home(gemini_dir)
     if home_dir is None:
         return []
-    block = profile_compiler.render_orchestration_block(profile)
     drift: list[str] = []
-    for subpath in GLOBAL_GUIDANCE_SUBPATHS:
-        path = home_dir / subpath
-        if not path.is_file():
-            continue
-        existing = read_text(path)
+    claude_path = home_dir / CLAUDE_GUIDANCE_SUBPATH
+    if claude_path.is_file():
+        block = profile_compiler.render_orchestration_block(bundle.profile_json)
+        existing = read_text(claude_path)
         try:
             merged = profile_compiler.merge_orchestration_md(existing, block)
         except ValueError as exc:
-            drift.append(f"{subpath.as_posix()} 托管块异常：{exc}")
+            drift.append(f"{CLAUDE_GUIDANCE_SUBPATH.as_posix()} 托管块异常：{exc}")
         else:
             if merged != existing:
-                drift.append(f"{subpath.as_posix()} 托管块缺失或已漂移")
+                drift.append(f"{CLAUDE_GUIDANCE_SUBPATH.as_posix()} 托管块缺失或已漂移")
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is not None:
+        codex_path = home_dir / CODEX_AGENTS_SUBPATH
+        if codex_path.is_file():
+            existing = read_text(codex_path)
+            try:
+                merged = profile_compiler.merge_codex_agents_md(existing, bundle.gemini_block)
+            except ValueError as exc:
+                drift.append(f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：{exc}")
+            else:
+                if merged != existing:
+                    drift.append(f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块缺失或已漂移")
+        elif codex_path.is_symlink() or codex_path.exists():
+            drift.append(
+                f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块异常：必须是普通文件或指向普通文件的符号链接"
+            )
+        else:
+            drift.append(f"{CODEX_AGENTS_SUBPATH.as_posix()} 托管块缺失或已漂移")
     return drift
+
+
+def _merged_codex_hooks(
+    gemini_dir: Path, engine_path: Path
+) -> tuple[Path, str, bool] | None:
+    """Plan the Turn Pilot hook additions for ``~/.codex/hooks.json``."""
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is None:
+        return None
+    path = codex_dir / CODEX_HOOKS_SUBPATH.name
+    if path.is_file():
+        existing = read_json_object(path, CODEX_HOOKS_SUBPATH.as_posix()) or {}
+    elif path.is_symlink() or path.exists():
+        raise SetupError(
+            f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：必须是普通文件或指向普通文件的符号链接"
+        )
+    else:
+        existing = {}
+    try:
+        merged = profile_compiler.merge_codex_hooks_json(existing, str(engine_path))
+    except ValueError as exc:
+        raise SetupError(f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：{exc}") from exc
+    changed = merged != existing or not path.is_file()
+    return path, json_text(merged), changed
+
+
+def _stripped_codex_hooks(gemini_dir: Path) -> tuple[Path, str] | None:
+    """Plan removing only Turn Pilot entries from ``~/.codex/hooks.json``."""
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is None:
+        return None
+    path = codex_dir / CODEX_HOOKS_SUBPATH.name
+    if not path.exists() and not path.is_symlink():
+        return None
+    if not path.is_file():
+        raise SetupError(
+            f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：必须是普通文件或指向普通文件的符号链接"
+        )
+    existing = read_json_object(path, CODEX_HOOKS_SUBPATH.as_posix()) or {}
+    try:
+        stripped = profile_compiler.strip_codex_hooks_json(existing)
+    except ValueError as exc:
+        raise SetupError(f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：{exc}") from exc
+    if stripped == existing:
+        return None
+    return path, json_text(stripped)
+
+
+def _codex_hooks_status(
+    gemini_dir: Path, engine_path: Path, *, installed_profile: bool
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Inspect ``~/.codex/hooks.json`` without touching ``config.toml`` trust state."""
+    codex_dir = _codex_host_dir(gemini_dir)
+    if codex_dir is None:
+        return None, []
+    path = codex_dir / CODEX_HOOKS_SUBPATH.name
+    drift: list[str] = []
+    if path.is_file():
+        try:
+            existing = read_json_object(path, CODEX_HOOKS_SUBPATH.as_posix()) or {}
+            installed, up_to_date = profile_compiler.has_codex_pilot_hooks(
+                existing, str(engine_path)
+            )
+        except (SetupError, ValueError) as exc:
+            drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：{exc}")
+            return {"path": str(path), "installed": False, "up_to_date": False}, drift
+    elif path.is_symlink() or path.exists():
+        drift.append(
+            f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：必须是普通文件或指向普通文件的符号链接"
+        )
+        return {"path": str(path), "installed": False, "up_to_date": False}, drift
+    else:
+        installed, up_to_date = False, False
+    if installed_profile and not up_to_date:
+        drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 的 Turn Pilot Hook 缺失或已漂移")
+    return {"path": str(path), "installed": installed, "up_to_date": up_to_date}, drift
 
 
 def _migrate_legacy_install(gemini_dir: Path) -> None:
@@ -662,6 +836,12 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
         "drift": [],
     }
     report["drift"].extend(_shell_env_drift(gemini_dir, installed=profile is not None))
+    codex_hooks_info, codex_hooks_drift = _codex_hooks_status(
+        gemini_dir, engine_path, installed_profile=profile is not None
+    )
+    if codex_hooks_info is not None:
+        report["codex_hooks"] = codex_hooks_info
+    report["drift"].extend(codex_hooks_drift)
     project_path = pilot_dir / "project.json"
     if project_path.exists() or project_path.is_symlink():
         report["drift"].append("检测到旧版 project.json，请运行 pilot apply --upgrade 移除")
@@ -683,7 +863,7 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
 
     existing_config = read_json_object(config_path, "config.json") or {}
     bundle = profile_compiler.compile_bundle(_resolve_installed_profile(gemini_dir, profile))
-    report["drift"].extend(_global_guidance_drift(bundle.profile_json, gemini_dir))
+    report["drift"].extend(_global_guidance_drift(bundle, gemini_dir))
     report.update(
         {
             "mode": bundle.profile_json["pilot"]["mode"],
@@ -1345,6 +1525,7 @@ def _uninstall_unlocked(args: argparse.Namespace) -> dict[str, Any]:
     )
     removed: list[str] = []
     global_guidance, global_labels = _stripped_global_guidance(gemini_dir)
+    codex_hooks_removal = _stripped_codex_hooks(gemini_dir)
     shell_env = _stripped_shell_env(gemini_dir)
     hooks = read_json_object(hooks_path, "hooks.json")
     if hooks is not None and (HOOK_GROUP in hooks or LEGACY_HOOK_GROUP in hooks):
@@ -1365,6 +1546,10 @@ def _uninstall_unlocked(args: argparse.Namespace) -> dict[str, Any]:
     for guidance_path, guidance_text in global_guidance:
         atomic_write_user_file(guidance_path, guidance_text)
     removed.extend(global_labels)
+    if codex_hooks_removal is not None:
+        codex_hooks_path, codex_hooks_text = codex_hooks_removal
+        atomic_write_user_file(codex_hooks_path, codex_hooks_text)
+        removed.append(f"{CODEX_HOOKS_SUBPATH.as_posix()}:{HOOK_GROUP}")
     for path, text in shell_env:
         atomic_write_user_file(path, text)
         removed.append(f"{path.name}:managed-block")
