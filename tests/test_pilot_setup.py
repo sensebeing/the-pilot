@@ -8245,26 +8245,32 @@ class GlobalGuidanceTest(unittest.TestCase):
         for path, original in self.guidance.items():
             self.assertEqual(path.read_text(encoding="utf-8"), original)
 
-    def test_bare_self_update_without_checkout_syncs_global_guidance(self) -> None:
-        # Failure means a default install updated without a local checkout
-        # skips the managed blocks, leaving stale priority guidance behind.
-        self.seed_guidance()
-        self.default_apply("--preset", "recommended")
-        self.strip_managed_blocks()
+    def run_in_process_self_update(self, *cli_args: str) -> dict:
         with mock.patch.dict(
             os.environ,
             {
                 "HOME": str(self.home),
                 "THE_PILOT_GEMINI_DIR": "",
                 "ORCA_AUTOPILOT_GEMINI_DIR": "",
+                "THE_PILOT_STATE_DIR": str(self.state),
+                "ORCA_AUTOPILOT_STATE_DIR": str(self.state),
+                "THE_PILOT_DISABLE_AUTO_UPDATE": "1",
             },
         ), mock.patch.object(
             installer, "_discover_checkout", return_value=(None, False)
         ):
             args = installer.build_parser().parse_args(
-                ["self-update", "--local-only", "--json"]
+                ["self-update", "--local-only", *cli_args, "--json"]
             )
-            report = installer.self_update(args)
+            return installer.self_update(args)
+
+    def test_bare_self_update_without_checkout_syncs_global_guidance(self) -> None:
+        # Failure means a default install updated without a local checkout
+        # skips the managed blocks, leaving stale priority guidance behind.
+        self.seed_guidance()
+        self.default_apply("--preset", "recommended")
+        self.strip_managed_blocks()
+        report = self.run_in_process_self_update()
         self.assertEqual(report["status"], "skipped_no_source", report)
         for path in self.guidance:
             self.assertIn(
@@ -8278,21 +8284,7 @@ class GlobalGuidanceTest(unittest.TestCase):
         self.seed_guidance()
         self.default_apply("--preset", "recommended", "--coordinator-agent", "codex")
         self.strip_managed_blocks()
-        with mock.patch.dict(
-            os.environ,
-            {
-                "HOME": str(self.home),
-                "THE_PILOT_GEMINI_DIR": "",
-                "ORCA_AUTOPILOT_GEMINI_DIR": "",
-                "THE_PILOT_DISABLE_AUTO_UPDATE": "1",
-            },
-        ), mock.patch.object(
-            installer, "_discover_checkout", return_value=(None, False)
-        ):
-            args = installer.build_parser().parse_args(
-                ["self-update", "--local-only", "--json"]
-            )
-            report = installer.self_update(args)
+        report = self.run_in_process_self_update()
         self.assertEqual(report["status"], "skipped_no_source", report)
         persisted = read_json(self.gemini / PROFILE_REL)
         self.assertEqual(persisted["orchestration"]["coordinator_agent"], "codex")
@@ -8309,20 +8301,7 @@ class GlobalGuidanceTest(unittest.TestCase):
         self.strip_managed_blocks()
         skill_root = self.root / "skill-root"
         skill_root.mkdir()
-        with mock.patch.dict(
-            os.environ,
-            {
-                "HOME": str(self.home),
-                "THE_PILOT_GEMINI_DIR": "",
-                "ORCA_AUTOPILOT_GEMINI_DIR": "",
-            },
-        ), mock.patch.object(
-            installer, "_discover_checkout", return_value=(None, False)
-        ):
-            args = installer.build_parser().parse_args(
-                ["self-update", "--local-only", "--home-dir", str(skill_root), "--json"]
-            )
-            report = installer.self_update(args)
+        report = self.run_in_process_self_update("--home-dir", str(skill_root))
         self.assertEqual(report["status"], "skipped_no_source", report)
         for path in self.guidance:
             self.assertIn(
