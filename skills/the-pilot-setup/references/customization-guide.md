@@ -4,14 +4,16 @@
 
 Universal templates live in the package. Installed `profile.json` stores
 personal preferences. The installer compiles global `config.json`, scene files,
-and agent guidance from these inputs. `pilot sync` refreshes the GEMINI.md scene
-summary after a scene edit. Upgrade recompiles the built-in scenes from the
-installed profile and removes any obsolete installed project snapshot.
+and agent guidance from these inputs. `pilot sync` refreshes the `GEMINI.md` and
+`~/.codex/AGENTS.md` scene summaries after a scene edit. Upgrade recompiles the
+built-in scenes from the installed profile and removes any obsolete installed
+project snapshot.
 
-Put shared repository shortcuts in `.pilot/project.json`. PreInvocation finds
-the nearest overlay from the active workspace and resolves its `entry_order`
-and `entry_specs` for that turn. A built-in entry can override individual fields
-and inherit the rest from the universal catalog. Use the repository's `AGENTS.md` or `CLAUDE.md`,
+Put shared repository shortcuts in `.pilot/project.json`. `PreInvocation`
+(Antigravity) and `UserPromptSubmit` (Codex CLI) find the nearest overlay from
+the active workspace and resolve its `entry_order` and `entry_specs` for that
+turn. A built-in entry can override individual fields and inherit the rest from
+the universal catalog. Use the repository's `AGENTS.md` or `CLAUDE.md`,
 runbooks, and authorized skills for delivery, notifications, and closeout rules.
 The project overlay stays in the repository.
 
@@ -71,9 +73,13 @@ colons and uses `null` to clear an agent's override.
 - Worker priority updates are locked and persistent; isolated roots do not sync
   other real client configuration files. A default `$HOME/.gemini` install also
   maintains the managed `THE_PILOT_ORCHESTRATION` block in `~/.claude/CLAUDE.md`
-  and `~/.codex/AGENTS.md`; a resolved install root other than `$HOME/.gemini`
-  never touches them. Existing conversations load changes at their next
-  PreInvocation, including after a new compaction checkpoint.
+  and, when `~/.codex` already exists, the full `THE_PILOT_PROFILE` block in
+  `~/.codex/AGENTS.md` plus `UserPromptSubmit`/`Stop` entries in
+  `~/.codex/hooks.json` (preserving existing hook order and never editing
+  `~/.codex/config.toml`; approve newly added Codex hooks once via `/hooks`); a
+  resolved install root other than `$HOME/.gemini` never touches them. Existing
+  conversations load changes at their next `PreInvocation` or `UserPromptSubmit`,
+  including after a new compaction checkpoint.
 
 The installer locks the profile and writes each file via same-directory atomic
 replacement. This is not a multi-file transaction; rerun a valid apply after a
