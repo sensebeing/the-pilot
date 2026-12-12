@@ -9309,6 +9309,14 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         run_setup_default(self.root, "apply", "--upgrade")
         self.assertEqual(json.loads(run_setup_default(self.root, "status").stdout)["drift"], [])
 
+        # Missing profile with residual Codex hooks surfaces residual drift symmetrically with shell_env.
+        profile_backup = (self.gemini / PROFILE_REL).read_text(encoding="utf-8")
+        (self.gemini / PROFILE_REL).unlink()
+        residual_report = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertIn("profile.json 缺失", residual_report["drift"])
+        self.assertIn(".codex/hooks.json 仍包含 Turn Pilot Hook", residual_report["drift"])
+        (self.gemini / PROFILE_REL).write_text(profile_backup, encoding="utf-8")
+
         # Uninstall strips AGENTS.md block and pilot hooks while preserving Orca hooks and config.toml.
         uninstall_report = json.loads(run_setup_default(self.root, "uninstall").stdout)
         self.assertIn(".codex/AGENTS.md:managed-block", uninstall_report["removed"])
@@ -9316,6 +9324,8 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         self.assertEqual(codex_agents_path.read_text(encoding="utf-8"), user_agents)
         self.assertEqual(read_json(codex_hooks_path), orca_hooks)
         self.assertEqual(config_toml.read_text(encoding="utf-8"), original_toml)
+        post_uninstall_status = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertNotIn(".codex/hooks.json 仍包含 Turn Pilot Hook", post_uninstall_status["drift"])
 
 
 class CodexHostRuntimeTest(unittest.TestCase):
@@ -9832,8 +9842,47 @@ class CodexHostRuntimeTest(unittest.TestCase):
         first_colon = json.loads(self.stop_hook("q-colon", colon_rollout, stop_hook_active=False).stdout)
         self.assertEqual(first_colon["decision"], "block")
         self.assertIn("冒号引导语", first_colon["reason"])
+        self.assertIn("request_user_input", first_colon["reason"])
+        self.assertIn("request_user_input_async", first_colon["reason"])
+        self.assertNotIn("ask_question", first_colon["reason"])
         second_colon = json.loads(self.stop_hook("q-colon", colon_rollout, stop_hook_active=True).stdout)
         self.assertEqual(second_colon, {})
+
+        # 3b. Real codex-cli 0.177.3 AgentMessage fallback uses capitalized {"type": "Text", "text": "..."}.
+        sends_before_fallback = len(send_calls(self.root))
+        capitalized_agent_msg_rollout = self.write_rollout(
+            "agent-msg-cap-text.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-cap-text"}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "Text", "text": "检查回退"}]},
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "AgentMessage",
+                            "content": [
+                                {
+                                    "type": "Text",
+                                    "text": '已完成核对。\n<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "大写 Text 回退主推"} -->',
+                                }
+                            ],
+                        },
+                    },
+                },
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("q-cap-text", capitalized_agent_msg_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before_fallback + 1)
+        self.assertIn("大写 Text 回退主推", send_calls(self.root)[-1])
 
         # 4. turn_aborted returns {} without sending.
         sends_before = len(send_calls(self.root))

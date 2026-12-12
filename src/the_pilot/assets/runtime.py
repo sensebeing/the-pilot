@@ -1377,7 +1377,7 @@ def _extract_codex_content_text(content: Any, *, allowed_types: Collection[str])
     for item in content:
         if isinstance(item, str):
             parts.append(item)
-        elif isinstance(item, dict) and item.get("type") in allowed_types:
+        elif isinstance(item, dict) and str(item.get("type") or "").lower() in allowed_types:
             text = item.get("text")
             if isinstance(text, str):
                 parts.append(text)
@@ -3858,15 +3858,23 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
                     cid=conversation_id,
                     turn_id=turn_id,
                 )
+                reason = (
+                    "上一条回复在冒号引导语处提前结束，既未发出 request_user_input / request_user_input_async 工具调用，"
+                    "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 request_user_input / request_user_input_async "
+                    "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
+                    "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
+                    if host == "codex"
+                    else (
+                        "上一条回复在冒号引导语处提前结束，既未发出 ask_question 工具调用，"
+                        "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 ask_question "
+                        "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
+                        "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
+                    )
+                )
                 return (
                     {
                         "decision": "block" if host == "codex" else "continue",
-                        "reason": (
-                            "上一条回复在冒号引导语处提前结束，既未发出 ask_question 工具调用，"
-                            "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 ask_question "
-                            "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
-                            "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
-                        ),
+                        "reason": reason,
                     },
                     "",
                 )

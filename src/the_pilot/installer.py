@@ -720,11 +720,15 @@ def _codex_hooks_status(
         return None, []
     path = codex_dir / CODEX_HOOKS_SUBPATH.name
     drift: list[str] = []
+    has_residual = False
     if path.is_file():
         try:
             existing = read_json_object(path, CODEX_HOOKS_SUBPATH.as_posix()) or {}
             installed, up_to_date = profile_compiler.has_codex_pilot_hooks(
                 existing, str(engine_path)
+            )
+            has_residual = installed or (
+                profile_compiler.strip_codex_hooks_json(existing) != existing
             )
         except (SetupError, ValueError) as exc:
             drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：{exc}")
@@ -738,6 +742,8 @@ def _codex_hooks_status(
         installed, up_to_date = False, False
     if installed_profile and not up_to_date:
         drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 的 Turn Pilot Hook 缺失或已漂移")
+    elif not installed_profile and has_residual:
+        drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 仍包含 Turn Pilot Hook")
     return {"path": str(path), "installed": installed, "up_to_date": up_to_date}, drift
 
 
