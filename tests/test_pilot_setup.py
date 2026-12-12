@@ -10364,6 +10364,14 @@ class CodexHostRuntimeTest(unittest.TestCase):
             profile_compiler.is_codex_pilot_hook_entry,
             runtime.is_codex_pilot_hook_entry,
         )
+        self.assertIs(
+            profile_compiler.has_codex_pilot_hooks,
+            runtime.has_codex_pilot_hooks,
+        )
+        self.assertIs(
+            profile_compiler.merge_codex_hooks_json,
+            runtime.merge_codex_hooks_json,
+        )
 
         home = self.root / "home"
         default_gemini = home / ".gemini"
@@ -10415,6 +10423,33 @@ class CodexHostRuntimeTest(unittest.TestCase):
         )
         self.assertEqual(sandbox_res.returncode, 0, sandbox_res.stderr)
         self.assertNotIn("codex_hooks", json.loads(sandbox_res.stdout))
+
+        # Duplicate Pilot groups before a custom hook must fail closed identically
+        # in both installer `pilot status` and standalone `runtime.py status`.
+        shifting_hooks = read_json(codex_dir / "hooks.json")
+        shifting_hooks["hooks"]["Stop"].append(copy.deepcopy(shifting_hooks["hooks"]["Stop"][-1]))
+        shifting_hooks["hooks"]["Stop"].append(
+            {"hooks": [{"type": "command", "command": "/usr/local/bin/custom-hook"}]}
+        )
+        write_json(codex_dir / "hooks.json", shifting_hooks)
+        installer_shift = json.loads(run_setup_default(self.root, "status").stdout)
+        standalone_shift_res = run_default_engine(
+            self.root, default_gemini, self.state, "status", "--json"
+        )
+        self.assertEqual(standalone_shift_res.returncode, 2)
+        standalone_shift = json.loads(standalone_shift_res.stdout)
+        self.assertFalse(installer_shift["codex_hooks"]["installed"])
+        self.assertFalse(standalone_shift["ok"])
+        self.assertEqual(
+            standalone_shift["codex_hooks"],
+            {"path": expected_path, "installed": False},
+        )
+        self.assertTrue(
+            any(runtime.CODEX_HOOK_TRUST_SHIFT_ERROR in msg for msg in installer_shift["drift"])
+        )
+        self.assertTrue(
+            any(runtime.CODEX_HOOK_TRUST_SHIFT_ERROR in msg for msg in standalone_shift["errors"])
+        )
 
         # Corrupt `~/.codex/hooks.json` records an error and returns exit code 2.
         (codex_dir / "hooks.json").write_text("{corrupt", encoding="utf-8")
@@ -10496,6 +10531,35 @@ class CodexHostRuntimeTest(unittest.TestCase):
             self.assertIn(marker, ctx)
             self.assertIn(expected_codex_tool, ctx)
             self.assertNotIn("ask_question", ctx)
+
+        # User-supplied arguments containing literal `` `ask_question` `` must NEVER
+        # be rewritten in bare entry, comma, or append-arg expansion paths.
+        for idx, (prompt, marker, expect_adapted_template) in enumerate(
+            (
+                ("r `ask_question`", "【Pilot 启动口令 `r` 展开】", False),
+                (",r `ask_question`", "【Pilot 快捷命令 `,r` 展开】", False),
+                ("d `ask_question`", "【Pilot 启动口令 `d` 展开】", False),
+                ("triage `ask_question` gate", "【Pilot 启动口令 `triage` 展开】", True),
+                (",triage `ask_question` gate", "【Pilot 快捷命令 `,triage` 展开】", True),
+            ),
+            start=10,
+        ):
+            ctx = self.additional_context(
+                self.prompt_hook(
+                    "codex-ask-adapt",
+                    prompt,
+                    rollout,
+                    turn_id=f"t{idx}",
+                    cwd=ws_overlay,
+                )
+            )
+            self.assertIn(marker, ctx)
+            self.assertIn("`ask_question`", ctx)
+            if expect_adapted_template:
+                self.assertIn(expected_codex_tool, ctx)
+                self.assertIn("排查 `ask_question` gate", ctx)
+            else:
+                self.assertNotIn("request_user_input", ctx)
 
         # AGY PreInvocation keeps `ask_question` unchanged (no-op for host == "agy").
         agy_transcript = write_transcript(

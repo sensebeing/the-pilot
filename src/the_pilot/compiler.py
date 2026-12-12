@@ -10,15 +10,22 @@ from typing import Any
 from .assets.runtime import (
     AGENT_LABELS,
     CODEX_HOOK_EVENTS,
+    CODEX_HOOK_STATUS_MESSAGES,
+    CODEX_HOOK_TRUST_SHIFT_ERROR,
     INTERACTIVE_PICKER_HOOK_MATCHER,
     adapt_guidance_for_host,
+    assert_non_pilot_coordinates_preserved,
     entry_comma_command,
     format_agent_order,
     format_worker_executor_clause,
     format_worker_launch_flags,
     format_worker_secondary_hint,
+    has_codex_pilot_hooks,
     is_codex_pilot_hook_command,
     is_codex_pilot_hook_entry,
+    merge_codex_hooks_json,
+    validated_codex_event_groups,
+    validated_codex_hooks_root,
 )
 from .defaults import (
     COORDINATOR_AGENTS,
@@ -43,16 +50,6 @@ from .project import ProfileError, project_specs
 from .profile import _copy_mapping, validate_profile
 
 LEGACY_ORCHESTRATION_HEADING = "## 子 Agent 与多任务编排规范（Orca Orchestration："
-
-CODEX_HOOK_STATUS_MESSAGES = {
-    "UserPromptSubmit": "Turn Pilot: expanding prompt",
-    "Stop": "Turn Pilot: checking next step",
-}
-
-CODEX_HOOK_TRUST_SHIFT_ERROR = (
-    "Codex hooks.json 中 Turn Pilot Hook 后存在其他 Hook，移除或去重会改变其 /hooks 信任索引，"
-    "已拒绝修改；请先手动调整 hooks.json 顺序后重试"
-)
 
 _COORDINATOR_TIER1_CLAUSES: dict[str, str] = {
     "agy": (
@@ -608,109 +605,15 @@ def strip_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
     return registry
 
 
-def _codex_pilot_hook_group(event: str, engine_path: str) -> dict[str, Any]:
-    quoted_engine = shlex.quote(str(Path(engine_path).expanduser().resolve()))
-    return {
-        "hooks": [
-            {
-                "type": "command",
-                "command": f"python3 {quoted_engine} hook --host codex --event {event}",
-                "timeout": 10,
-                "statusMessage": CODEX_HOOK_STATUS_MESSAGES[event],
-            }
-        ]
-    }
-
-
-def _validated_codex_hooks_root(existing: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
-    registry = _copy_mapping(existing, "codex hooks registry") if existing else {}
-    raw_hooks = registry.get("hooks")
-    if raw_hooks is None:
-        hooks_map: dict[str, Any] = {}
-    elif isinstance(raw_hooks, dict):
-        hooks_map = dict(raw_hooks)
-    else:
-        raise ValueError("Codex hooks.json 的 hooks 字段必须是 JSON 对象")
-    registry["hooks"] = hooks_map
-    return registry, hooks_map
-
-
-def _validated_codex_event_groups(hooks_map: dict[str, Any], event: str) -> list[dict[str, Any]]:
-    raw_groups = hooks_map.get(event)
-    if raw_groups is None:
-        return []
-    if not isinstance(raw_groups, list):
-        raise ValueError(f"Codex hooks.json 的 hooks.{event} 必须是 JSON 数组")
-    groups: list[dict[str, Any]] = []
-    for group in raw_groups:
-        if not isinstance(group, dict):
-            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组项必须是 JSON 对象")
-        raw_entries = group.get("hooks")
-        if raw_entries is not None and not isinstance(raw_entries, list):
-            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组内 hooks 必须是 JSON 数组")
-        groups.append(dict(group))
-    return groups
-
-
-def _non_pilot_hook_coordinates(
-    groups: list[dict[str, Any]],
-) -> list[tuple[int, int, dict[str, Any]]]:
-    """Return ``(group_idx, hook_idx, entry)`` for every non-pilot hook entry."""
-    coords: list[tuple[int, int, dict[str, Any]]] = []
-    for group_idx, group in enumerate(groups):
-        for hook_idx, entry in enumerate(group.get("hooks") or []):
-            if not is_codex_pilot_hook_entry(entry):
-                coords.append((group_idx, hook_idx, entry))
-    return coords
-
-
-def _assert_non_pilot_coordinates_preserved(
-    before_groups: list[dict[str, Any]], after_groups: list[dict[str, Any]],
-) -> None:
-    if _non_pilot_hook_coordinates(before_groups) != _non_pilot_hook_coordinates(after_groups):
-        raise ValueError(CODEX_HOOK_TRUST_SHIFT_ERROR)
-
-
-def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[str, Any]:
-    """Append or update Turn Pilot Codex hooks without shifting any other hook's trust index."""
-    registry, hooks_map = _validated_codex_hooks_root(existing)
-    for event in CODEX_HOOK_EVENTS:
-        groups = _validated_codex_event_groups(hooks_map, event)
-        desired = _codex_pilot_hook_group(event, engine_path)
-        updated: list[dict[str, Any]] = []
-        placed = False
-        for group in groups:
-            entries = list(group.get("hooks") or [])
-            pilot_mask = [is_codex_pilot_hook_entry(entry) for entry in entries]
-            if entries and all(pilot_mask):
-                if not placed:
-                    updated.append(desired)
-                    placed = True
-                continue
-            if any(pilot_mask):
-                cleaned_group = dict(group)
-                cleaned_group["hooks"] = [
-                    entry for entry, is_pilot in zip(entries, pilot_mask) if not is_pilot
-                ]
-                updated.append(cleaned_group)
-                continue
-            updated.append(group)
-        if not placed:
-            updated.append(desired)
-        _assert_non_pilot_coordinates_preserved(groups, updated)
-        hooks_map[event] = updated
-    return registry
-
-
 def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
     """Remove Turn Pilot hook entries only when all other hooks keep their trust indices."""
     if not existing or "hooks" not in existing:
         return _copy_mapping(existing, "codex hooks registry") if existing else {}
-    registry, hooks_map = _validated_codex_hooks_root(existing)
+    registry, hooks_map = validated_codex_hooks_root(existing)
     for event in CODEX_HOOK_EVENTS:
         if event not in hooks_map:
             continue
-        groups = _validated_codex_event_groups(hooks_map, event)
+        groups = validated_codex_event_groups(hooks_map, event)
         updated: list[dict[str, Any]] = []
         removed_any = False
         for group in groups:
@@ -727,7 +630,7 @@ def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
                 cleaned_group = dict(group)
                 cleaned_group["hooks"] = remaining
                 updated.append(cleaned_group)
-        _assert_non_pilot_coordinates_preserved(groups, updated)
+        assert_non_pilot_coordinates_preserved(groups, updated)
         if removed_any and not updated:
             hooks_map.pop(event, None)
         else:
@@ -739,9 +642,9 @@ def has_any_codex_pilot_hook(existing: dict[str, Any]) -> bool:
     """Return True when Codex hooks.json still contains any Turn Pilot hook entry."""
     if not existing or "hooks" not in existing:
         return False
-    _, hooks_map = _validated_codex_hooks_root(existing)
+    _, hooks_map = validated_codex_hooks_root(existing)
     for event in CODEX_HOOK_EVENTS:
-        groups = _validated_codex_event_groups(hooks_map, event)
+        groups = validated_codex_event_groups(hooks_map, event)
         if any(
             is_codex_pilot_hook_entry(entry)
             for group in groups
@@ -749,24 +652,6 @@ def has_any_codex_pilot_hook(existing: dict[str, Any]) -> bool:
         ):
             return True
     return False
-
-
-def has_codex_pilot_hooks(existing: dict[str, Any], engine_path: str) -> tuple[bool, bool]:
-    """Return ``(installed, up_to_date)`` for Codex hooks.json."""
-    _, hooks_map = _validated_codex_hooks_root(existing)
-    installed = True
-    for event in CODEX_HOOK_EVENTS:
-        groups = _validated_codex_event_groups(hooks_map, event)
-        if not any(
-            is_codex_pilot_hook_entry(entry)
-            for group in groups
-            for entry in (group.get("hooks") or [])
-        ):
-            installed = False
-    if not installed:
-        return False, False
-    expected = merge_codex_hooks_json(existing, engine_path)
-    return True, existing == expected
 
 
 def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:

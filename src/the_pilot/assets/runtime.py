@@ -16,6 +16,7 @@ the active workspace and live only for the current PreInvocation.
 from __future__ import annotations
 
 import argparse
+import copy
 import errno
 import fcntl
 import hashlib
@@ -82,6 +83,14 @@ WORKER_AGENT_ALIASES = {
 ORCA_AGENT_IDS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
 PILOT_HOSTS = ("agy", "codex")
 CODEX_HOOK_EVENTS = ("UserPromptSubmit", "Stop")
+CODEX_HOOK_STATUS_MESSAGES = {
+    "UserPromptSubmit": "Turn Pilot: expanding prompt",
+    "Stop": "Turn Pilot: checking next step",
+}
+CODEX_HOOK_TRUST_SHIFT_ERROR = (
+    "Codex hooks.json 中 Turn Pilot Hook 后存在其他 Hook，移除或去重会改变其 /hooks 信任索引，"
+    "已拒绝修改；请先手动调整 hooks.json 顺序后重试"
+)
 HOST_QUESTION_TOOLS = {
     "agy": "`ask_question`",
     "codex": "`request_user_input` / `request_user_input_async`",
@@ -133,6 +142,130 @@ def is_codex_pilot_hook_entry(entry: Any) -> bool:
         and entry.get("type") == "command"
         and is_codex_pilot_hook_command(str(entry.get("command") or ""))
     )
+
+
+def _codex_pilot_hook_group(event: str, engine_path: str) -> dict[str, Any]:
+    quoted_engine = shlex.quote(str(Path(engine_path).expanduser().resolve()))
+    return {
+        "hooks": [
+            {
+                "type": "command",
+                "command": f"python3 {quoted_engine} hook --host codex --event {event}",
+                "timeout": 10,
+                "statusMessage": CODEX_HOOK_STATUS_MESSAGES[event],
+            }
+        ]
+    }
+
+
+def validated_codex_hooks_root(
+    existing: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and copy the Codex hooks.json root object."""
+    if existing is None:
+        registry: dict[str, Any] = {}
+    elif isinstance(existing, dict):
+        registry = copy.deepcopy(existing)
+    else:
+        raise ValueError("codex hooks registry 必须是 JSON 对象")
+    raw_hooks = registry.get("hooks")
+    if raw_hooks is None:
+        hooks_map: dict[str, Any] = {}
+    elif isinstance(raw_hooks, dict):
+        hooks_map = dict(raw_hooks)
+    else:
+        raise ValueError("Codex hooks.json 的 hooks 字段必须是 JSON 对象")
+    registry["hooks"] = hooks_map
+    return registry, hooks_map
+
+
+def validated_codex_event_groups(
+    hooks_map: dict[str, Any], event: str,
+) -> list[dict[str, Any]]:
+    """Validate and shallow-copy one event's hook groups array."""
+    raw_groups = hooks_map.get(event)
+    if raw_groups is None:
+        return []
+    if not isinstance(raw_groups, list):
+        raise ValueError(f"Codex hooks.json 的 hooks.{event} 必须是 JSON 数组")
+    groups: list[dict[str, Any]] = []
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组项必须是 JSON 对象")
+        raw_entries = group.get("hooks")
+        if raw_entries is not None and not isinstance(raw_entries, list):
+            raise ValueError(f"Codex hooks.json 的 hooks.{event} 组内 hooks 必须是 JSON 数组")
+        groups.append(dict(group))
+    return groups
+
+
+def non_pilot_hook_coordinates(
+    groups: list[dict[str, Any]],
+) -> list[tuple[int, int, dict[str, Any]]]:
+    """Return ``(group_idx, hook_idx, entry)`` for every non-pilot hook entry."""
+    coords: list[tuple[int, int, dict[str, Any]]] = []
+    for group_idx, group in enumerate(groups):
+        for hook_idx, entry in enumerate(group.get("hooks") or []):
+            if not is_codex_pilot_hook_entry(entry):
+                coords.append((group_idx, hook_idx, entry))
+    return coords
+
+
+def assert_non_pilot_coordinates_preserved(
+    before_groups: list[dict[str, Any]], after_groups: list[dict[str, Any]],
+) -> None:
+    """Fail closed if modifying Turn Pilot hooks shifts another hook's trust index."""
+    if non_pilot_hook_coordinates(before_groups) != non_pilot_hook_coordinates(after_groups):
+        raise ValueError(CODEX_HOOK_TRUST_SHIFT_ERROR)
+
+
+def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[str, Any]:
+    """Append or update Turn Pilot Codex hooks without shifting any other hook's trust index."""
+    registry, hooks_map = validated_codex_hooks_root(existing)
+    for event in CODEX_HOOK_EVENTS:
+        groups = validated_codex_event_groups(hooks_map, event)
+        desired = _codex_pilot_hook_group(event, engine_path)
+        updated: list[dict[str, Any]] = []
+        placed = False
+        for group in groups:
+            entries = list(group.get("hooks") or [])
+            pilot_mask = [is_codex_pilot_hook_entry(entry) for entry in entries]
+            if entries and all(pilot_mask):
+                if not placed:
+                    updated.append(desired)
+                    placed = True
+                continue
+            if any(pilot_mask):
+                cleaned_group = dict(group)
+                cleaned_group["hooks"] = [
+                    entry for entry, is_pilot in zip(entries, pilot_mask) if not is_pilot
+                ]
+                updated.append(cleaned_group)
+                continue
+            updated.append(group)
+        if not placed:
+            updated.append(desired)
+        assert_non_pilot_coordinates_preserved(groups, updated)
+        hooks_map[event] = updated
+    return registry
+
+
+def has_codex_pilot_hooks(existing: dict[str, Any], engine_path: str) -> tuple[bool, bool]:
+    """Return ``(installed, up_to_date)`` for Codex hooks.json using one trust-safe check."""
+    _, hooks_map = validated_codex_hooks_root(existing)
+    installed = True
+    for event in CODEX_HOOK_EVENTS:
+        groups = validated_codex_event_groups(hooks_map, event)
+        if not any(
+            is_codex_pilot_hook_entry(entry)
+            for group in groups
+            for entry in (group.get("hooks") or [])
+        ):
+            installed = False
+    if not installed:
+        return False, False
+    expected = merge_codex_hooks_json(existing, engine_path)
+    return True, existing == expected
 
 
 def host_question_tool(host: str = "agy") -> str:
@@ -3509,9 +3642,9 @@ def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[s
             if alias:
                 command = find_comma_command(config, alias)
                 if command:
-                    expanded = render_template(str(command.get("template") or ""), arg=arg)
+                    template = adapt_guidance_for_host(str(command.get("template") or ""), host)
+                    expanded = render_template(template, arg=arg)
                     if expanded:
-                        expanded = adapt_guidance_for_host(expanded, host)
                         state["last_scene"] = str(command.get("scene") or "")
                         state["workflow_type"] = str(command.get("workflow_type") or "")
                         message = (
@@ -3526,9 +3659,9 @@ def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[s
                 if isinstance(spec, dict):
                     requires_arg = bool(spec.get("requires_arg", False))
                     if not requires_arg or arg:
-                        expanded = render_template(str(spec.get("template") or ""), arg=arg)
+                        template = adapt_guidance_for_host(str(spec.get("template") or ""), host)
+                        expanded = render_template(template, arg=arg)
                         if expanded:
-                            expanded = adapt_guidance_for_host(expanded, host)
                             state["workflow_type"] = str(spec.get("workflow_type") or "")
                             message = (
                                 f"【Pilot 启动口令 `{key}` 展开】"
@@ -4404,44 +4537,10 @@ def _inspect_codex_hooks_status() -> tuple[dict[str, Any] | None, str]:
     raw, status, detail = load_json(codex_hooks_path)
     if status != "ok" or raw is None:
         return {"path": str(codex_hooks_path), "installed": False}, detail
-    hooks_map = raw.get("hooks")
-    if hooks_map is None:
-        return {"path": str(codex_hooks_path), "installed": False}, ""
-    if not isinstance(hooks_map, dict):
-        return (
-            {"path": str(codex_hooks_path), "installed": False},
-            f"{codex_hooks_path}: hooks must be a JSON object",
-        )
-    installed = True
-    for event in CODEX_HOOK_EVENTS:
-        groups = hooks_map.get(event)
-        if groups is None:
-            installed = False
-            continue
-        if not isinstance(groups, list):
-            return (
-                {"path": str(codex_hooks_path), "installed": False},
-                f"{codex_hooks_path}: hooks.{event} must be a JSON array",
-            )
-        event_found = False
-        for group in groups:
-            if not isinstance(group, dict):
-                return (
-                    {"path": str(codex_hooks_path), "installed": False},
-                    f"{codex_hooks_path}: hooks.{event} group must be a JSON object",
-                )
-            entries = group.get("hooks")
-            if entries is None:
-                continue
-            if not isinstance(entries, list):
-                return (
-                    {"path": str(codex_hooks_path), "installed": False},
-                    f"{codex_hooks_path}: hooks.{event} group hooks must be a JSON array",
-                )
-            if any(is_codex_pilot_hook_entry(entry) for entry in entries):
-                event_found = True
-        if not event_found:
-            installed = False
+    try:
+        installed, _ = has_codex_pilot_hooks(raw, str(Path(__file__).resolve()))
+    except ValueError as exc:
+        return {"path": str(codex_hooks_path), "installed": False}, f"{codex_hooks_path}: {exc}"
     return {"path": str(codex_hooks_path), "installed": installed}, ""
 
 
