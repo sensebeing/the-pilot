@@ -80,6 +80,7 @@ WORKER_AGENT_ALIASES = {
     "codex": "codex", "agy": "agy", "antigravity": "agy",
 }
 ORCA_AGENT_IDS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+PILOT_HOSTS = ("agy", "codex")
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "agy": "AGY"}
 WORKER_EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 WORKER_TARGETS = (*WORKER_AGENT_ALIASES, "status")
@@ -846,7 +847,11 @@ def workspace_config(
                         break
         return effective
     except (OSError, ValueError, RuntimeError) as exc:
-        log_event("project_overlay_invalid", cid=payload.get("conversationId"), error=str(exc))
+        log_event(
+            "project_overlay_invalid",
+            cid=payload.get("conversationId") or payload.get("session_id"),
+            error=str(exc),
+        )
         return config
 
 
@@ -1171,6 +1176,29 @@ def _profile_block_bounds(text: str) -> tuple[int, int] | None:
     return blocks[0] if blocks else None
 
 
+def _update_codex_agents_worker_guidance(
+    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+) -> str | None:
+    """Refresh worker slots in ``~/.codex/AGENTS.md`` across profile or legacy blocks."""
+    has_profile = any(
+        marker in text
+        for marker in (GEMINI_BEGIN, GEMINI_END, LEGACY_GEMINI_BEGIN, LEGACY_GEMINI_END)
+    )
+    has_orch = any(marker in text for marker in (ORCHESTRATION_BEGIN, ORCHESTRATION_END))
+    if has_profile and has_orch:
+        log_event("profile_block_ambiguous")
+        return None
+    if has_profile:
+        bounds = _profile_block_bounds(text)
+        if bounds is None:
+            return None
+        start, end = bounds
+        return text[:start] + replace_worker_guidance(text[start:end], workers, worker_models) + text[end:]
+    if has_orch:
+        return update_orchestration_guidance(text, workers, worker_models)
+    return text
+
+
 def set_worker_agents(target: str) -> tuple[bool, list[str], list[str], dict[str, dict[str, str]]]:
     primary = normalize_worker_agent(target)
     if primary is None:
@@ -1200,14 +1228,22 @@ def set_worker_agents(target: str) -> tuple[bool, list[str], list[str], dict[str
                 text = text[:start] + guidance + text[end:]
                 prepared.append((GEMINI_MD_PATH, text))
             if GEMINI_DIR.resolve() == (Path.home() / ".gemini").resolve():
-                for path in (Path.home() / ".claude/CLAUDE.md", Path.home() / ".codex/AGENTS.md"):
-                    if path.is_file():
-                        text = path.read_text(encoding="utf-8")
-                        guidance = update_orchestration_guidance(text, new_workers, models)
-                        if guidance is None:
-                            return failure
-                        if guidance != text:
-                            user_prepared.append((path, guidance))
+                claude_path = Path.home() / ".claude/CLAUDE.md"
+                if claude_path.is_file():
+                    text = claude_path.read_text(encoding="utf-8")
+                    guidance = update_orchestration_guidance(text, new_workers, models)
+                    if guidance is None:
+                        return failure
+                    if guidance != text:
+                        user_prepared.append((claude_path, guidance))
+                codex_path = Path.home() / ".codex/AGENTS.md"
+                if codex_path.is_file():
+                    text = codex_path.read_text(encoding="utf-8")
+                    guidance = _update_codex_agents_worker_guidance(text, new_workers, models)
+                    if guidance is None:
+                        return failure
+                    if guidance != text:
+                        user_prepared.append((codex_path, guidance))
         except (OSError, UnicodeError) as exc:
             log_event("worker_guidance_read_failed", error=str(exc))
             return failure
@@ -1332,9 +1368,245 @@ def _hydrate_step(
     steps[index] = full_item
 
 
+def _extract_codex_content_text(content: Any, *, allowed_types: Collection[str]) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict) and str(item.get("type") or "").lower() in allowed_types:
+            text = item.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _extract_codex_tool_output(output: Any) -> str:
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        return _extract_codex_content_text(
+            output, allowed_types=("text", "input_text", "output_text"),
+        )
+    if output is not None:
+        return json.dumps(output, ensure_ascii=False)
+    return ""
+
+
+def _read_codex_steps(
+    transcript_path: str | None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Project a Codex rollout JSONL file into canonical Turn Pilot steps."""
+    if not transcript_path:
+        return [], False, False
+    path = Path(transcript_path)
+    if not path.is_file():
+        log_event("transcript_missing", path=str(path))
+        return [], False, False
+    nodes: list[dict[str, Any]] = []
+    call_nodes: dict[str, dict[str, Any]] = {}
+    complete = True
+    valid_records = 0
+    turn_aborted = False
+    active_turn_id = ""
+    pending_user_dedup: tuple[str, int, str, str] | None = None
+    turn_assistant_texts: set[str] = set()
+    last_fallback_node_idx: int | None = None
+    last_fallback_text = ""
+
+    def emit_user_input(source: str, raw_text: str, record_turn_id: str) -> None:
+        nonlocal turn_aborted, pending_user_dedup, last_fallback_node_idx, last_fallback_text
+        text = raw_text.strip()
+        effective_turn_id = record_turn_id or active_turn_id
+        if pending_user_dedup is not None:
+            prev_source, prev_idx, prev_text, prev_turn_id = pending_user_dedup
+            if (
+                prev_source != source
+                and prev_text == text
+                and (not prev_turn_id or not effective_turn_id or prev_turn_id == effective_turn_id)
+            ):
+                if effective_turn_id and not nodes[prev_idx]["step"].get("turn_id"):
+                    nodes[prev_idx]["step"]["turn_id"] = effective_turn_id
+                pending_user_dedup = None
+                return
+        nodes.append(
+            {"step": {"type": "USER_INPUT", "content": text, "turn_id": effective_turn_id}}
+        )
+        pending_user_dedup = (source, len(nodes) - 1, text, effective_turn_id)
+        turn_aborted = False
+        turn_assistant_texts.clear()
+        last_fallback_node_idx = None
+        last_fallback_text = ""
+
+    def emit_checkpoint() -> None:
+        nonlocal pending_user_dedup, last_fallback_node_idx
+        pending_user_dedup = None
+        last_fallback_node_idx = None
+        if not nodes or nodes[-1]["step"].get("type") != "CHECKPOINT":
+            nodes.append({"step": {"type": "CHECKPOINT"}})
+
+    try:
+        with path.open("rb") as handle:
+            for raw_line in handle:
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    record = json.loads(line)
+                except ValueError:
+                    complete = False
+                    continue
+                if not isinstance(record, dict):
+                    complete = False
+                    continue
+                valid_records += 1
+                record_type = record.get("type")
+                payload = record.get("payload")
+                if record_type == "compacted":
+                    emit_checkpoint()
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if record_type == "turn_context":
+                    turn_id = str(payload.get("turn_id") or "")
+                    if turn_id:
+                        active_turn_id = turn_id
+                    continue
+                if record_type == "event_msg":
+                    event_type = payload.get("type")
+                    record_turn_id = str(payload.get("turn_id") or "")
+                    if record_turn_id:
+                        active_turn_id = record_turn_id
+                    if event_type == "task_started":
+                        pending_user_dedup = None
+                        continue
+                    if event_type == "turn_aborted":
+                        turn_aborted = True
+                        pending_user_dedup = None
+                        continue
+                    if event_type == "user_message":
+                        emit_user_input(
+                            "user_message", str(payload.get("message") or ""), record_turn_id
+                        )
+                        continue
+                    if event_type == "agent_message":
+                        text = str(payload.get("message") or "")
+                        if text and text not in turn_assistant_texts:
+                            pending_user_dedup = None
+                            last_fallback_node_idx = len(nodes)
+                            last_fallback_text = text
+                            nodes.append(
+                                {"step": {"type": "PLANNER_RESPONSE", "content": text, "tool_calls": []}}
+                            )
+                            turn_assistant_texts.add(text)
+                        continue
+                    if event_type == "item_completed":
+                        item = payload.get("item")
+                        if not isinstance(item, dict):
+                            continue
+                        item_type = item.get("type")
+                        if item_type == "UserMessage":
+                            text = _extract_codex_content_text(
+                                item.get("content"), allowed_types=("text", "input_text")
+                            )
+                            emit_user_input("item_completed", text, record_turn_id)
+                        elif item_type == "ContextCompaction":
+                            emit_checkpoint()
+                        elif item_type == "AgentMessage":
+                            text = _extract_codex_content_text(
+                                item.get("content"), allowed_types=("output_text", "text")
+                            )
+                            if not text and isinstance(item.get("text"), str):
+                                text = item["text"]
+                            if text and text not in turn_assistant_texts:
+                                pending_user_dedup = None
+                                last_fallback_node_idx = len(nodes)
+                                last_fallback_text = text
+                                nodes.append(
+                                    {"step": {"type": "PLANNER_RESPONSE", "content": text, "tool_calls": []}}
+                                )
+                                turn_assistant_texts.add(text)
+                    continue
+                if record_type == "response_item":
+                    item_type = payload.get("type")
+                    if item_type == "function_call":
+                        pending_user_dedup = None
+                        last_fallback_node_idx = None
+                        call_id = str(payload.get("call_id") or "")
+                        call_entry = {
+                            "name": str(payload.get("name") or ""),
+                            "arguments": payload.get("arguments"),
+                            "call_id": call_id,
+                        }
+                        node: dict[str, Any] = {
+                            "step": {
+                                "type": "PLANNER_RESPONSE",
+                                "content": "",
+                                "tool_calls": [call_entry],
+                            },
+                            "output": None,
+                        }
+                        nodes.append(node)
+                        if call_id:
+                            call_nodes[call_id] = node
+                    elif item_type == "function_call_output":
+                        call_id = str(payload.get("call_id") or "")
+                        target = call_nodes.get(call_id)
+                        if target is not None:
+                            output_step: dict[str, Any] = {
+                                "type": "TOOL_RESPONSE",
+                                "status": "DONE",
+                                "content": _extract_codex_tool_output(payload.get("output")),
+                            }
+                            if payload.get("is_error"):
+                                output_step["is_error"] = True
+                            target["output"] = output_step
+                    elif item_type == "message" and payload.get("role") == "assistant":
+                        text = _extract_codex_content_text(
+                            payload.get("content"), allowed_types=("output_text", "text")
+                        )
+                        if text:
+                            pending_user_dedup = None
+                            if (
+                                last_fallback_node_idx is not None
+                                and last_fallback_node_idx == len(nodes) - 1
+                                and last_fallback_text == text
+                            ):
+                                last_fallback_node_idx = None
+                                turn_assistant_texts.add(text)
+                            else:
+                                last_fallback_node_idx = None
+                                nodes.append(
+                                    {"step": {"type": "PLANNER_RESPONSE", "content": text, "tool_calls": []}}
+                                )
+                                turn_assistant_texts.add(text)
+    except OSError as exc:
+        log_event("transcript_read_failed", path=str(path), error=str(exc))
+        return [], False, False
+
+    steps: list[dict[str, Any]] = []
+    for node in nodes:
+        steps.append(node["step"])
+        output_step = node.get("output")
+        if output_step is not None:
+            steps.append(output_step)
+
+    if valid_records == 0:
+        complete = False
+    if not complete:
+        log_event("transcript_incomplete", path=str(path), steps=len(steps))
+    return steps, complete, turn_aborted
+
+
 def read_steps(
-    transcript_path: str | None, *, hydrate: bool = True,
+    transcript_path: str | None, *, hydrate: bool = True, host: str = "agy",
 ) -> tuple[list[dict[str, Any]], bool]:
+    if host == "codex":
+        steps, complete, _ = _read_codex_steps(transcript_path)
+        return steps, complete
     if not transcript_path:
         return [], False
     path = Path(transcript_path)
@@ -2055,14 +2327,31 @@ def turn_identity(steps: list[dict[str, Any]]) -> str:
     return f"{last_user_index}:{len(steps)}:{digest}"
 
 
-def turn_user_identity(steps: list[dict[str, Any]]) -> str:
-    for index in range(len(steps) - 1, -1, -1):
-        if steps[index].get("type") != "USER_INPUT":
-            continue
-        content = str(steps[index].get("content") or "")
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-        return f"{index}:{digest}"
-    return ""
+def _user_turn_entries(
+    steps: list[dict[str, Any]], *, host: str = "agy",
+) -> list[tuple[int, dict[str, Any]]]:
+    if host == "codex":
+        return [
+            (ordinal, step)
+            for ordinal, step in enumerate(
+                step for step in steps if step.get("type") == "USER_INPUT"
+            )
+        ]
+    return [
+        (index, step)
+        for index, step in enumerate(steps)
+        if step.get("type") == "USER_INPUT"
+    ]
+
+
+def turn_user_identity(steps: list[dict[str, Any]], *, host: str = "agy") -> str:
+    entries = _user_turn_entries(steps, host=host)
+    if not entries:
+        return ""
+    turn_index, step = entries[-1]
+    content = str(step.get("content") or "")
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    return f"{turn_index}:{digest}"
 
 
 def _parse_user_turn_index(turn_id: str) -> int | None:
@@ -2197,7 +2486,7 @@ def _apply_turn_entry(
 
 
 def _caught_up_user_input(
-    steps: list[dict[str, Any]], current_user_turn: str
+    steps: list[dict[str, Any]], current_user_turn: str, *, host: str = "agy",
 ) -> tuple[str | None, str]:
     """Return `(user_text, "")` when exactly one readable user turn elapsed."""
     current_index = _parse_user_turn_index(current_user_turn)
@@ -2205,8 +2494,8 @@ def _caught_up_user_input(
         return None, "unparseable_current_turn"
     newer_user_steps = [
         step
-        for index, step in enumerate(steps)
-        if index > current_index and step.get("type") == "USER_INPUT"
+        for index, step in _user_turn_entries(steps, host=host)
+        if index > current_index
     ]
     if len(newer_user_steps) != 1:
         return None, "multiple_turns_skipped"
@@ -2223,6 +2512,7 @@ def _reconcile_stop_catch_up(
     steps: list[dict[str, Any]],
     previous_user_turn: str,
     user_turn: str,
+    host: str = "agy",
 ) -> None:
     """Reconcile a missed PreInvocation when Stop observes a strictly newer user turn."""
     advanced_wave: tuple[int, int] | None = None
@@ -2252,7 +2542,7 @@ def _reconcile_stop_catch_up(
             state["current_user_turn_id"] = user_turn
     else:
         caught_up_text, unverified_reason = _caught_up_user_input(
-            steps, previous_user_turn
+            steps, previous_user_turn, host=host,
         )
         if caught_up_text is not None:
             worker_target, mode_target, (is_rr, _), loop_cmd = _parse_control_commands(
@@ -2366,7 +2656,11 @@ def same_path(left: str, right: str) -> bool:
         return left.rstrip("/") == right.rstrip("/")
 
 
-def _connected_antigravity_terminals() -> list[dict[str, Any]]:
+def _agent_identity_for_host(host: str) -> str:
+    return ORCA_AGENT_IDS.get(host, "antigravity")
+
+
+def _connected_terminals(agent_identity: str = "antigravity") -> list[dict[str, Any]]:
     result = run_orca(["terminal", "list", "--json"], timeout=3)
     if result is None or result.returncode != 0:
         log_event("terminal_list_failed", returncode=None if result is None else result.returncode)
@@ -2385,18 +2679,30 @@ def _connected_antigravity_terminals() -> list[dict[str, Any]]:
         item
         for item in terminals
         if isinstance(item, dict)
-        and item.get("agentIdentity") == "antigravity"
+        and item.get("agentIdentity") == agent_identity
         and item.get("connected") is True
     ]
 
 
-def resolve_terminal(workspace_path: str, explicit_handle: str = "") -> str:
+def _connected_antigravity_terminals() -> list[dict[str, Any]]:
+    return _connected_terminals("antigravity")
+
+
+def _terminals_for_agent(agent_identity: str) -> list[dict[str, Any]]:
+    if agent_identity == "antigravity":
+        return _connected_antigravity_terminals()
+    return _connected_terminals(agent_identity)
+
+
+def resolve_terminal(
+    workspace_path: str, explicit_handle: str = "", *, agent_identity: str = "antigravity",
+) -> str:
     if not workspace_path:
         log_event("terminal_workspace_missing")
         return ""
     requested = explicit_handle.strip() or os.environ.get("ORCA_TERMINAL_HANDLE", "").strip()
     candidates = [
-        item for item in _connected_antigravity_terminals()
+        item for item in _terminals_for_agent(agent_identity)
         if item.get("writable", True) is not False
     ]
     if requested:
@@ -2421,10 +2727,12 @@ def resolve_terminal(workspace_path: str, explicit_handle: str = "") -> str:
     return str(matched[0].get("handle") or "")
 
 
-def _terminal_incarnation_matches(handle: str, expected_incarnation: str) -> bool:
+def _terminal_incarnation_matches(
+    handle: str, expected_incarnation: str, *, agent_identity: str = "antigravity",
+) -> bool:
     if not expected_incarnation:
         return False
-    for terminal in _connected_antigravity_terminals():
+    for terminal in _terminals_for_agent(agent_identity):
         if terminal.get("handle") == handle:
             return terminal.get("incarnationId") == expected_incarnation
     return False
@@ -2484,6 +2792,17 @@ def _wait_for_terminal_receipt(
 
 def injection(message: str) -> dict[str, Any]:
     return {"injectSteps": [{"ephemeralMessage": message}]}
+
+
+def _format_injection(message: str, host: str = "agy") -> dict[str, Any]:
+    if host == "codex":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": message,
+            }
+        }
+    return injection(message)
 
 
 def _ps_process(pid: int) -> tuple[int, str, str] | None:
@@ -2756,7 +3075,9 @@ def _running_script_sha256() -> str:
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
-def _sync_and_maybe_reexec(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+def _sync_and_maybe_reexec(
+    event: str, payload: dict[str, Any], *, host: str = "agy",
+) -> dict[str, Any] | None:
     # The supervised child uses the updated engine without starting another
     # repair that its parent could interrupt when the re-exec times out.
     if _env_value("THE_PILOT_REEXEC", "ORCA_AUTOPILOT_REEXEC") == "1":
@@ -2771,8 +3092,11 @@ def _sync_and_maybe_reexec(event: str, payload: dict[str, Any]) -> dict[str, Any
             return None
         if hashlib.sha256(updated_engine.read_bytes()).hexdigest() == running_sha256:
             return None
+        command = [sys.executable, str(updated_engine), "hook", "--event", event]
+        if host != "agy":
+            command.extend(["--host", host])
         result = subprocess.run(
-            [sys.executable, str(updated_engine), "hook", "--event", event],
+            command,
             input=json.dumps(payload, ensure_ascii=False),
             text=True,
             capture_output=True,
@@ -2797,22 +3121,47 @@ def _sync_and_maybe_reexec(event: str, payload: dict[str, Any]) -> dict[str, Any
     return output
 
 
-def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    conversation_id = str(payload.get("conversationId") or "")
-    if not conversation_id:
+def _codex_prompt_entry_user_turn(
+    steps: list[dict[str, Any]], text: str, payload: Mapping[str, Any],
+) -> str:
+    """Compute the Codex user-turn identity before UserMessage is flushed."""
+    entries = _user_turn_entries(steps, host="codex")
+    payload_turn_id = str(payload.get("turn_id") or "")
+    if (
+        entries
+        and payload_turn_id
+        and str(entries[-1][1].get("turn_id") or "") == payload_turn_id
+        and extract_user_text(str(entries[-1][1].get("content") or "")) == text
+    ):
+        ordinal = entries[-1][0]
+    else:
+        ordinal = len(entries)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return f"{ordinal}:{digest}"
+
+
+def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[str, Any]:
+    if host == "codex":
+        conversation_id = str(payload.get("session_id") or "")
+        text = str(payload.get("prompt") or "").strip()
+        transcript_path = payload.get("transcript_path")
+        hook_event = "UserPromptSubmit"
+    else:
+        conversation_id = str(payload.get("conversationId") or "")
+        text = extract_user_text(str(payload.get("lastUserInput") or ""))
+        transcript_path = payload.get("transcriptPath")
+        hook_event = "PreInvocation"
+    if not conversation_id or not text:
         return {}
-    text = extract_user_text(str(payload.get("lastUserInput") or ""))
-    if not text:
-        return {}
-    steps, complete = read_steps(payload.get("transcriptPath"))
+    steps, complete = read_steps(transcript_path, host=host)
     if not complete:
         log_event("pre_invocation_transcript_incomplete", cid=conversation_id)
     if is_dispatched_worker(steps, text):
         return {}
-    if not is_first_invocation_of_turn(steps):
+    if host == "agy" and not is_first_invocation_of_turn(steps):
         return {}
 
-    reexec_output = _sync_and_maybe_reexec("PreInvocation", payload)
+    reexec_output = _sync_and_maybe_reexec(hook_event, payload, host=host)
     if reexec_output is not None:
         return reexec_output
     worker_target, mode_target, (is_rr, rr_focus), loop_cmd = _parse_control_commands(text)
@@ -2822,7 +3171,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if config is not None and profile is not None:
         config = workspace_config(config, profile, payload)
     scenes, scene_errors = scan_scenes()
-    user_turn = turn_user_identity(steps)
+    if host == "codex":
+        user_turn = _codex_prompt_entry_user_turn(steps, text, payload)
+    else:
+        user_turn = turn_user_identity(steps, host="agy")
     recovery_requested = bool(_named_command(text, {"pilot", "autopilot"}, {"recover"}))
     with state_lock(conversation_id):
         state = load_state(conversation_id)
@@ -2861,14 +3213,15 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 return {}
             if not backup_state(conversation_id):
-                return injection(RECOVERY_FAILED_MESSAGE)
+                return _format_injection(RECOVERY_FAILED_MESSAGE, host)
             if not save_state(conversation_id, {"current_user_turn_id": user_turn}):
                 log_event("state_recovery_failed", cid=conversation_id)
-                return injection(RECOVERY_FAILED_MESSAGE)
+                return _format_injection(RECOVERY_FAILED_MESSAGE, host)
             log_event("state_recovered", cid=conversation_id)
-            return injection(
+            return _format_injection(
                 "【Pilot 会话状态已恢复】原状态文件已备份留证并重建；"
-                "自动投递恢复正常。请用一句话告知用户，无需执行其他操作。"
+                "自动投递恢复正常。请用一句话告知用户，无需执行其他操作。",
+                host,
             )
         worker_reload_msg = ""
         prev_workers = state.get("loaded_worker_agents")
@@ -2920,7 +3273,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             if not save_state(conversation_id, state):
                 log_event("pre_state_save_failed", cid=conversation_id)
             message = "\n\n".join(p for p in (worker_reload_msg, message) if p)
-            return injection(message + " 请仅用一句话回复，并以 <!-- pilot: scene=NONE --> 结尾。")
+            return _format_injection(
+                message + " 请仅用一句话回复，并以 <!-- pilot: scene=NONE --> 结尾。",
+                host,
+            )
 
         if mode_target:
             target = mode_target
@@ -2939,7 +3295,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 )
             if not save_state(conversation_id, state):
                 log_event("pre_state_save_failed", cid=conversation_id)
-            return injection("\n\n".join(p for p in (worker_reload_msg, message) if p))
+            return _format_injection(
+                "\n\n".join(p for p in (worker_reload_msg, message) if p),
+                host,
+            )
 
         if is_rr:
             had_loop = state.pop("loop", None) is not None
@@ -2950,7 +3309,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 log_event("pre_state_save_failed", cid=conversation_id)
             message = _render_re_review_prompt(rr_focus)
             log_event("rr_expanded", cid=conversation_id, has_focus=bool(rr_focus))
-            return injection("\n\n".join(p for p in (worker_reload_msg, message) if p))
+            return _format_injection(
+                "\n\n".join(p for p in (worker_reload_msg, message) if p),
+                host,
+            )
 
         if loop_cmd is not None:
             action = loop_cmd["action"]
@@ -3034,7 +3396,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     message = _render_loop_start_prompt(max_waves, goal)
             if not committed and not save_state(conversation_id, state):
                 log_event("pre_state_save_failed", cid=conversation_id)
-            return injection("\n\n".join(p for p in (worker_reload_msg, message) if p))
+            return _format_injection(
+                "\n\n".join(p for p in (worker_reload_msg, message) if p),
+                host,
+            )
 
         loop_context_msg = ""
         active_loop = _active_loop(state)
@@ -3120,7 +3485,11 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         elif not save_state(conversation_id, state):
             log_event("pre_state_save_failed", cid=conversation_id)
         message = "\n\n".join(p for p in (worker_reload_msg, loop_context_msg, message) if p)
-        return injection(message) if message else {}
+        return _format_injection(message, host) if message else {}
+
+
+def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    return handle_prompt_entry(payload, host="agy")
 
 
 def find_comma_command(config: dict[str, Any], alias: str) -> dict[str, Any] | None:
@@ -3236,10 +3605,13 @@ def _record_unconfirmed_delivery(
     return True
 
 
-def _delivery_confirmation_env() -> dict[str, str]:
+def _delivery_confirmation_env(*, host: str = "agy") -> dict[str, str]:
     env = os.environ.copy()
     env.pop("THE_PILOT_REEXEC", None)
     env.pop("ORCA_AUTOPILOT_REEXEC", None)
+    if host == "codex":
+        env["THE_PILOT_OSC_TARGET"] = "none"
+        return env
     if "THE_PILOT_OSC_TARGET" in env:
         return env
     env["THE_PILOT_OSC_TARGET"] = "none"
@@ -3262,7 +3634,7 @@ def _delivery_confirmation_env() -> dict[str, str]:
 
 def _settle_accepted_auto_submit(
     conversation_id: str, state: dict[str, Any], prompt: dict[str, Any],
-    *, transcript_path: str, handle: str,
+    *, transcript_path: str, handle: str, host: str = "agy",
 ) -> str:
     scene = str(state.get("scene") or "")
     request_id = str(prompt.get("requestId") or "").strip()
@@ -3278,7 +3650,7 @@ def _settle_accepted_auto_submit(
         state.update(delivery_request_id=request_id, delivery_deadline_at=time.time() + CONFIRM_DEADLINE_SECONDS)
     if not save_state(conversation_id, state):
         log_event("auto_submit_state_failed", cid=conversation_id, scene=scene, request_id=request_id)
-        return OSC_7501_WAITING_QUESTION
+        return OSC_7501_WAITING_QUESTION if host == "agy" else ""
     if not confirm:
         details = {"request_id": request_id} if verified else {}
         log_event("auto_submitted", cid=conversation_id, scene=scene, verified=verified, **details)
@@ -3290,6 +3662,7 @@ def _settle_accepted_auto_submit(
         subprocess.Popen(
             [
                 sys.executable, str(Path(__file__).resolve()), "confirm-delivery",
+                "--host", host,
                 "--cid", conversation_id,
                 "--user-turn", state["current_user_turn_id"],
                 "--turn-id", state["last_settled_turn_id"],
@@ -3299,18 +3672,18 @@ def _settle_accepted_auto_submit(
                 "--transcript", transcript_path,
                 "--parent-pid", str(stop_pid),
             ],
-            env=_delivery_confirmation_env(),
+            env=_delivery_confirmation_env(host=host),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         _record_unconfirmed_delivery(conversation_id, state, request_id, "confirm_spawn_failed")
-        return OSC_7501_WAITING_QUESTION
+        return OSC_7501_WAITING_QUESTION if host == "agy" else ""
     log_event("auto_submit_accepted", cid=conversation_id, scene=scene, request_id=request_id)
     return ""
 
 
-def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[str, Any], str]:
     """Decide the Stop hook action and the OSC 7501 frame it implies.
 
     The frame is emitted only after the hook prints its decision: ``""`` keeps
@@ -3319,23 +3692,42 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     `blocked:kind=question` makes Orca hold mail while the agent waits behind a
     picker or an unconfirmed prefilled draft. That hold decides mail delivery
     only while this hook is the pane's sole OSC 7501 emitter. Agy's built-in
-    emitter can supersede the hook's frame after Stop returns.
+    emitter can supersede the hook's frame after Stop returns. Codex hooks
+    never emit OSC frames.
     """
-    termination = str(payload.get("terminationReason") or "")
-    fully_idle = payload.get("fullyIdle")
-    if fully_idle is None:
-        fully_idle = payload.get("fully_idle")
-    error = str(payload.get("error") or "").strip()
-    conversation_id = str(payload.get("conversationId") or "")
-    if termination != "NO_TOOL_CALL" or fully_idle is not True:
-        # A tool call is running, background work is still active, or the stop
-        # is synthetic: the turn has not reached rest, so no status is claimed.
-        return {"decision": "allow"}, ""
-    if error or not conversation_id:
-        return {"decision": "allow"}, OSC_7501_DONE
-    transcript_path = payload.get("transcriptPath")
-    steps, complete = read_steps(transcript_path)
-    user_turn = turn_user_identity(steps)
+    allow_response: dict[str, Any] = {"decision": "allow"} if host == "agy" else {}
+
+    def osc(frame: str) -> str:
+        return frame if host == "agy" else ""
+
+    if host == "codex":
+        conversation_id = str(payload.get("session_id") or "")
+        if not conversation_id:
+            return allow_response, ""
+        transcript_path = payload.get("transcript_path")
+        continuation_active = bool(payload.get("stop_hook_active"))
+        steps, complete, turn_aborted = _read_codex_steps(transcript_path)
+        if turn_aborted:
+            log_event("stop_turn_aborted", cid=conversation_id)
+            return allow_response, ""
+    else:
+        termination = str(payload.get("terminationReason") or "")
+        fully_idle = payload.get("fullyIdle")
+        if fully_idle is None:
+            fully_idle = payload.get("fully_idle")
+        error = str(payload.get("error") or "").strip()
+        conversation_id = str(payload.get("conversationId") or "")
+        if termination != "NO_TOOL_CALL" or fully_idle is not True:
+            # A tool call is running, background work is still active, or the stop
+            # is synthetic: the turn has not reached rest, so no status is claimed.
+            return allow_response, ""
+        if error or not conversation_id:
+            return allow_response, OSC_7501_DONE
+        transcript_path = payload.get("transcriptPath")
+        continuation_active = bool(payload.get("continuationActive"))
+        steps, complete = read_steps(transcript_path, host="agy")
+
+    user_turn = turn_user_identity(steps, host=host)
     worker_turn = is_dispatched_worker(steps)
     turn_steps = current_turn_steps(steps) if steps else []
     unsettled_reason, picker_open = (
@@ -3346,24 +3738,24 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
         # response. Pressing Enter from an orchestration delivery would answer
         # it by accident.
         if _stop_turn_is_stale_in_session(conversation_id, user_turn):
-            return {"decision": "allow"}, ""
-        return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
+            return allow_response, ""
+        return allow_response, osc(OSC_7501_WAITING_QUESTION)
     if not complete:
         if _stop_turn_is_stale_in_session(conversation_id, user_turn):
-            return {"decision": "allow"}, ""
+            return allow_response, ""
         log_event("stop_transcript_incomplete", cid=conversation_id)
-        return {"decision": "allow"}, OSC_7501_DONE
+        return allow_response, osc(OSC_7501_DONE)
     if not steps or worker_turn:
         if _stop_turn_is_stale_in_session(conversation_id, user_turn):
-            return {"decision": "allow"}, ""
-        return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, ""
+        return allow_response, osc(OSC_7501_DONE)
 
     turn_id = turn_identity(steps)
     if not user_turn:
         log_event("stop_turn_identity_missing", cid=conversation_id)
-        return {"decision": "allow"}, OSC_7501_DONE
+        return allow_response, osc(OSC_7501_DONE)
 
-    reexec_output = _sync_and_maybe_reexec("Stop", payload)
+    reexec_output = _sync_and_maybe_reexec("Stop", payload, host=host)
     if reexec_output is not None:
         result = reexec_output.get("result")
         osc_frame = reexec_output.get("osc_frame")
@@ -3371,19 +3763,19 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             raise HookExecutionError(
                 "engine_reexec_invalid_output", "Stop re-exec must return a hook result and OSC frame"
             )
-        return result, osc_frame
+        return result, osc(osc_frame)
     with state_lock(conversation_id):
         state = load_state(conversation_id)
         with _file_lock(PILOT_DIR / ".pilot.lock"):
             profile, scenes = _load_stop_settings(conversation_id, state)
         if state is None:
             log_event("stop_state_corrupt", cid=conversation_id)
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
         current_user_turn = str(state.get("current_user_turn_id") or "")
         if _reject_stale_stop_turn(conversation_id, current_user_turn, user_turn):
             # A newer PreInvocation already claimed this pane as working; an
             # obsolete Stop must never overwrite that active turn's status.
-            return {"decision": "allow"}, ""
+            return allow_response, ""
         if current_user_turn and current_user_turn != user_turn:
             _reconcile_stop_catch_up(
                 conversation_id,
@@ -3391,6 +3783,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 steps=steps,
                 previous_user_turn=current_user_turn,
                 user_turn=user_turn,
+                host=host,
             )
         else:
             state["current_user_turn_id"] = user_turn
@@ -3404,8 +3797,8 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 picker_open=picker_open,
             )
             return (
-                {"decision": "allow"},
-                OSC_7501_WAITING_QUESTION if picker_open else OSC_7501_DONE,
+                allow_response,
+                osc(OSC_7501_WAITING_QUESTION if picker_open else OSC_7501_DONE),
             )
         status = str(state.get("delivery_status") or "")
         request_id = str(state.get("delivery_request_id") or "")
@@ -3416,7 +3809,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             and time.time() >= float(state.get("delivery_deadline_at") or 0.0)
         ):
             _record_unconfirmed_delivery(conversation_id, state, request_id, "confirm_abandoned")
-            return {"decision": "allow"}, OSC_7501_WAITING_QUESTION
+            return allow_response, osc(OSC_7501_WAITING_QUESTION)
         if (
             state.get("last_settled_turn_id") == turn_id
             or status in {"pending", "unknown"}
@@ -3429,8 +3822,8 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 status=status,
             )
             return (
-                {"decision": "allow"},
-                _osc_frame_for_delivery_status(state),
+                allow_response,
+                osc(_osc_frame_for_delivery_status(state)),
             )
         _clear_delivery_confirmation(state)
 
@@ -3438,7 +3831,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
         if not planners:
             clear_suggestion(state)
             save_state(conversation_id, state)
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
 
         parsed = parse_suggestion(str(planners[-1].get("content") or ""))
         if parsed["invalid"]:
@@ -3446,7 +3839,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             if (
                 parsed["invalid"] == "missing_tag"
                 and current_mode(profile) != "off"
-                and not bool(payload.get("continuationActive"))
+                and not continuation_active
                 and state.get("continued_unasked_turn_id") != user_turn
                 and turn_steps[-1] is last_planner
                 and _has_unasked_question_lead_in(last_planner)
@@ -3459,21 +3852,29 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                         cid=conversation_id,
                         turn_id=turn_id,
                     )
-                    return {"decision": "allow"}, OSC_7501_DONE
+                    return allow_response, osc(OSC_7501_DONE)
                 log_event(
                     "stop_continue_unasked_question",
                     cid=conversation_id,
                     turn_id=turn_id,
                 )
+                reason = (
+                    "上一条回复在冒号引导语处提前结束，既未发出 request_user_input / request_user_input_async 工具调用，"
+                    "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 request_user_input / request_user_input_async "
+                    "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
+                    "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
+                    if host == "codex"
+                    else (
+                        "上一条回复在冒号引导语处提前结束，既未发出 ask_question 工具调用，"
+                        "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 ask_question "
+                        "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
+                        "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
+                    )
+                )
                 return (
                     {
-                        "decision": "continue",
-                        "reason": (
-                            "上一条回复在冒号引导语处提前结束，既未发出 ask_question 工具调用，"
-                            "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 ask_question "
-                            "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
-                            "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
-                        ),
+                        "decision": "block" if host == "codex" else "continue",
+                        "reason": reason,
                     },
                     "",
                 )
@@ -3484,7 +3885,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 cid=conversation_id,
                 reason=str(parsed["invalid"]),
             )
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
 
         scene = str(parsed["scene"])
         primary = str(parsed["prompt"])
@@ -3497,15 +3898,18 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             elif not save_state(conversation_id, state):
                 log_event("stop_state_save_failed", cid=conversation_id, action="loop_done")
             log_event("loop_completed", cid=conversation_id, had_loop=had_loop)
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
         if not primary or scene == "NONE":
             clear_suggestion(state)
             save_state(conversation_id, state)
             log_event("stop_without_suggestion", cid=conversation_id, scene=scene or "")
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
 
         workspaces = payload.get("workspacePaths") or []
-        workspace_path = str(workspaces[0]) if isinstance(workspaces, list) and workspaces else ""
+        workspace_path = (
+            (str(workspaces[0]) if isinstance(workspaces, list) and workspaces else "")
+            or str(payload.get("cwd") or "")
+        )
         explicit_handle = str(payload.get("terminalHandle") or "")
         previous_count = int(state.get("consecutive_auto_turns") or 0)
         gate_action = str(parsed["gate"])
@@ -3517,7 +3921,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             save_state(conversation_id, state)
             event = "stop_without_suggestion" if scene not in scenes else "stop_mode_off"
             log_event(event, cid=conversation_id, scene=scene)
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
 
         if loop_signal == "next":
             active_loop = _active_loop(state)
@@ -3529,7 +3933,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 else:
                     save_state(conversation_id, state)
                 log_event("loop_inactive", cid=conversation_id, scene=scene)
-                return {"decision": "allow"}, OSC_7501_DONE
+                return allow_response, osc(OSC_7501_DONE)
             if active_loop["wave"] >= active_loop["max_waves"]:
                 wave = active_loop["wave"]
                 max_waves = active_loop["max_waves"]
@@ -3543,9 +3947,10 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                     wave=wave,
                     max_waves=max_waves,
                 )
-                return {"decision": "allow"}, OSC_7501_DONE
+                return allow_response, osc(OSC_7501_DONE)
 
-        handle = resolve_terminal(workspace_path, explicit_handle)
+        agent_identity = _agent_identity_for_host(host)
+        handle = resolve_terminal(workspace_path, explicit_handle, agent_identity=agent_identity)
 
         loop_flag = {"loop_next": True} if loop_signal == "next" else {}
         candidates = [
@@ -3581,14 +3986,20 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 )
                 auto_submit = auto_submit and still_admitted
                 if scene in scenes and mode != "off":
-                    # Agy writes the transcript independently of both locks.
-                    latest_steps, complete = read_steps(transcript_path)
+                    # The host writes the transcript independently of both locks.
+                    if host == "codex":
+                        latest_steps, complete, latest_aborted = _read_codex_steps(transcript_path)
+                        if latest_aborted:
+                            log_event("stop_turn_aborted", cid=conversation_id)
+                            return allow_response, ""
+                    else:
+                        latest_steps, complete = read_steps(transcript_path, host="agy")
                     if not complete:
                         log_event("stop_transcript_incomplete", cid=conversation_id)
-                        return {"decision": "allow"}, ""
-                    if turn_user_identity(latest_steps) != user_turn or turn_identity(latest_steps) != turn_id:
+                        return allow_response, ""
+                    if turn_user_identity(latest_steps, host=host) != user_turn or turn_identity(latest_steps) != turn_id:
                         log_event("stop_transcript_changed", cid=conversation_id, turn_id=turn_id)
-                        return {"decision": "allow"}, ""
+                        return allow_response, ""
                     if auto_submit:
                         state.update(
                             gate_action=gate,
@@ -3601,7 +4012,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                             _commit_loop_state(conversation_id, state, "loop_next_auto_submit")
                         elif not save_state(conversation_id, state):
                             log_event("auto_submit_state_failed", cid=conversation_id, scene=scene)
-                            return {"decision": "allow"}, OSC_7501_DONE
+                            return allow_response, osc(OSC_7501_DONE)
                     elif loop_signal == "next":
                         _commit_loop_state(conversation_id, state, "loop_next_prefill")
                     try:
@@ -3614,7 +4025,7 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             save_state(conversation_id, state)
             event = "stop_without_suggestion" if scene not in scenes else "stop_mode_off"
             log_event(event, cid=conversation_id, scene=scene)
-            return {"decision": "allow"}, OSC_7501_DONE
+            return allow_response, osc(OSC_7501_DONE)
 
         outcome = "none"
         receipt = {}
@@ -3638,8 +4049,13 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
                     outcome = "rejected"
                     details["reason"] = observation
                 else:
-                    return {"decision": "allow"}, _settle_accepted_auto_submit(
-                        conversation_id, state, prompt, transcript_path=transcript_path, handle=handle,
+                    return allow_response, _settle_accepted_auto_submit(
+                        conversation_id,
+                        state,
+                        prompt,
+                        transcript_path=transcript_path,
+                        handle=handle,
+                        host=host,
                     )
             if outcome == "rejected":
                 _rollback_auto_submit(state, previous_count, previous_text)
@@ -3668,14 +4084,14 @@ def _evaluate_stop(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
             save_state(conversation_id, state)
         log_event(event, cid=conversation_id, scene=scene, **details)
         return (
-            {"decision": "allow"},
-            _osc_frame_for_delivery_status(state),
+            allow_response,
+            osc(_osc_frame_for_delivery_status(state)),
         )
 
 
-def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
+def handle_stop(payload: dict[str, Any], *, host: str = "agy") -> dict[str, Any]:
     """Return only the Stop hook decision for direct callers."""
-    return _evaluate_stop(payload)[0]
+    return _evaluate_stop(payload, host=host)[0]
 
 
 def _timeout_seconds(variable: str, default: float) -> float:
@@ -3713,12 +4129,15 @@ def _owns_delivery_confirmation(state: dict[str, Any], args: argparse.Namespace)
 
 
 def _new_transcript_input(
-    steps: list[dict[str, Any]], expected_user_turn: str,
+    steps: list[dict[str, Any]], expected_user_turn: str, *, host: str = "agy",
 ) -> dict[str, Any] | None:
-    user_turn = turn_user_identity(steps)
+    user_turn = turn_user_identity(steps, host=host)
     if not user_turn or user_turn == expected_user_turn:
         return None
-    latest_user = next(step for step in reversed(steps) if step.get("type") == "USER_INPUT")
+    entries = _user_turn_entries(steps, host=host)
+    if not entries:
+        return None
+    latest_user = entries[-1][1]
     if (
         "content" in _truncated_fields(latest_user)
         and user_turn.partition(":")[0] == expected_user_turn.partition(":")[0]
@@ -3731,14 +4150,15 @@ def _new_transcript_input(
 
 def _poll_turn_start(args: argparse.Namespace) -> None:
     # Polling is advisory. Repeat all decision reads after taking the session lock.
+    host = getattr(args, "host", "agy")
     timeout = _timeout_seconds("THE_PILOT_CONFIRM_TIMEOUT_MS", CONFIRM_TIMEOUT_SECONDS)
     deadline = time.monotonic() + timeout
     while True:
         state = load_state(args.cid)
         if state is None or not _owns_delivery_confirmation(state, args):
             return
-        steps, _ = read_steps(args.transcript, hydrate=False)
-        if _new_transcript_input(steps, args.user_turn) is not None:
+        steps, _ = read_steps(args.transcript, hydrate=False, host=host)
+        if _new_transcript_input(steps, args.user_turn, host=host) is not None:
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -3747,6 +4167,7 @@ def _poll_turn_start(args: argparse.Namespace) -> None:
 
 
 def command_confirm_delivery(args: argparse.Namespace) -> int:
+    host = getattr(args, "host", "agy")
     stop_exited = _wait_for_stop_exit(args.parent_pid)
     if stop_exited:
         _poll_turn_start(args)
@@ -3766,8 +4187,8 @@ def command_confirm_delivery(args: argparse.Namespace) -> int:
             log_event("auto_submit_superseded", cid=cid, request_id=request_id)
             return 0
 
-        steps, complete = read_steps(args.transcript, hydrate=False)
-        latest_user = _new_transcript_input(steps, args.user_turn)
+        steps, complete = read_steps(args.transcript, hydrate=False, host=host)
+        latest_user = _new_transcript_input(steps, args.user_turn, host=host)
         if latest_user is not None:
             _clear_delivery_request(state)
             if save_state(cid, state):
@@ -3788,8 +4209,13 @@ def command_confirm_delivery(args: argparse.Namespace) -> int:
             reason = "transcript_changed"
         else:
             reason = "turn_start_timeout"
-        if _record_unconfirmed_delivery(cid, state, request_id, reason) and _terminal_incarnation_matches(
-            args.terminal, args.incarnation,
+        agent_identity = _agent_identity_for_host(host)
+        if (
+            _record_unconfirmed_delivery(cid, state, request_id, reason)
+            and host == "agy"
+            and _terminal_incarnation_matches(
+                args.terminal, args.incarnation, agent_identity=agent_identity,
+            )
         ):
             emit_osc_7501(OSC_7501_WAITING_QUESTION)
     return 0
@@ -3864,10 +4290,38 @@ def command_sync() -> int:
             print("GEMINI.md 的场景托管标记缺失、重复或顺序错误。", file=sys.stderr)
             return 2
         begin_marker, end_marker, start, end = bounds
-        inner = f"{begin_marker}\n\n{render_scenes_block(scenes)}\n\n{end_marker}"
+        rendered_scenes = render_scenes_block(scenes)
+        inner = f"{begin_marker}\n\n{rendered_scenes}\n\n{end_marker}"
         merged = text[:start] + inner + text[end + len(end_marker):]
+
+        codex_update: tuple[Path, str] | None = None
+        if GEMINI_DIR.resolve() == (Path.home() / ".gemini").resolve():
+            codex_agents_path = Path.home() / ".codex" / "AGENTS.md"
+            if codex_agents_path.is_file():
+                try:
+                    codex_text = codex_agents_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as exc:
+                    print(f"无法读取 .codex/AGENTS.md：{exc}", file=sys.stderr)
+                    return 2
+                if any(
+                    marker in codex_text
+                    for marker in (SCENES_BEGIN, SCENES_END, LEGACY_SCENES_BEGIN, LEGACY_SCENES_END)
+                ):
+                    codex_bounds = _scenes_marker_bounds(codex_text)
+                    if codex_bounds is None:
+                        print(".codex/AGENTS.md 的场景托管标记缺失、重复或顺序错误。", file=sys.stderr)
+                        return 2
+                    c_begin, c_end_marker, c_start, c_end = codex_bounds
+                    c_inner = f"{c_begin}\n\n{rendered_scenes}\n\n{c_end_marker}"
+                    codex_merged = codex_text[:c_start] + c_inner + codex_text[c_end + len(c_end_marker):]
+                    if codex_merged != codex_text:
+                        codex_update = (codex_agents_path, codex_merged)
+
         if not save_text(GEMINI_MD_PATH, merged):
             print("无法写入 GEMINI.md。", file=sys.stderr)
+            return 2
+        if codex_update is not None and not save_user_text(codex_update[0], codex_update[1]):
+            print("无法写入 .codex/AGENTS.md。", file=sys.stderr)
             return 2
     log_event("scenes_synced")
     print("已按 scenes/*.md 刷新 GEMINI.md 场景段。")
@@ -4092,34 +4546,54 @@ def _hook_failure(event: str, error: str, detail: str) -> int:
     return 2
 
 
-def run_hook(event: str) -> int:
+def run_hook(event: str, *, host: str = "agy") -> int:
+    if host not in PILOT_HOSTS:
+        return _hook_failure(event, "unsupported_host", f"unsupported host: {host}")
     payload, payload_err = read_payload()
     if payload is None:
         return _hook_failure(event, "invalid_payload", payload_err)
     try:
-        if event == "SessionStart":
-            initial_input = extract_user_text(str(payload.get("lastUserInput") or ""))
-            emit_osc_7501(OSC_7501_WORKING if initial_input else OSC_7501_DONE)
-            print("{}", flush=True)
-            return 0
-        if event in ("PreToolUse", "PostToolUse"):
-            return _handle_picker_tool_hook(event, payload)
-        if event == "PreInvocation":
-            result = handle_pre_invocation(payload)
-            osc_frame = OSC_7501_WORKING
+        if host == "codex":
+            if event == "UserPromptSubmit":
+                result = handle_prompt_entry(payload, host="codex")
+                osc_frame = ""
+            elif event == "Stop":
+                result, _ = _evaluate_stop(payload, host="codex")
+                osc_frame = ""
+            else:
+                raise HookExecutionError(
+                    "unsupported_event",
+                    f"Codex host does not support hook event {event!r}",
+                )
         else:
-            result, osc_frame = _evaluate_stop(payload)
+            if event == "SessionStart":
+                initial_input = extract_user_text(str(payload.get("lastUserInput") or ""))
+                emit_osc_7501(OSC_7501_WORKING if initial_input else OSC_7501_DONE)
+                print("{}", flush=True)
+                return 0
+            if event in ("PreToolUse", "PostToolUse"):
+                return _handle_picker_tool_hook(event, payload)
+            if event == "PreInvocation":
+                result = handle_pre_invocation(payload)
+                osc_frame = OSC_7501_WORKING
+            elif event == "Stop":
+                result, osc_frame = _evaluate_stop(payload, host="agy")
+            else:
+                raise HookExecutionError(
+                    "unsupported_event",
+                    f"AGY host does not support hook event {event!r}",
+                )
     except HookExecutionError as exc:
         return _hook_failure(event, exc.code, exc.detail)
     except Exception as exc:
-        log_event("hook_failed", hook_event=event, error=repr(exc))
+        log_event("hook_failed", hook_event=event, host=host, error=repr(exc))
         return _hook_failure(event, "internal_error", repr(exc))
     reexecuted = _env_value("THE_PILOT_REEXEC", "ORCA_AUTOPILOT_REEXEC") == "1"
     # The parent publishes the decision and writes the child's exact frame
     # using its connection to the pane. Only the private Stop pipe gets this receipt.
     output = {"result": result, "osc_frame": osc_frame} if reexecuted and event == "Stop" else result
     print(json.dumps(output, ensure_ascii=False), flush=True)
-    if not reexecuted and osc_frame:
+    if host == "agy" and not reexecuted and osc_frame:
         emit_osc_7501(osc_frame)
     return 0
 
@@ -4192,15 +4666,28 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--json", action="store_true")
     mode = subparsers.add_parser("mode", help="切换或查看 Pilot 模式")
     mode.add_argument("target", nargs="?", default="status", choices=(*MODES, "status"))
-    hook = subparsers.add_parser("hook", help="运行 Antigravity 生命周期 Hook")
+    hook = subparsers.add_parser("hook", help="运行宿主 Agent 生命周期 Hook")
+    hook.add_argument(
+        "--host",
+        choices=PILOT_HOSTS,
+        default="agy",
+        help="宿主 Agent 运行时（agy 或 codex，默认 agy）",
+    )
     hook.add_argument(
         "--event",
         required=True,
-        choices=("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"),
+        choices=(
+            "SessionStart",
+            "PreInvocation",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+        ),
     )
     status = subparsers.add_parser("status", help="查看模式、场景与 Hook 状态")
     status.add_argument("--json", action="store_true")
-    subparsers.add_parser("sync", help="按 scenes/*.md 刷新 GEMINI.md 场景段")
+    subparsers.add_parser("sync", help="按 scenes/*.md 刷新 GEMINI.md 与 Codex AGENTS.md 场景段")
     setter = subparsers.add_parser("set", help="修改开局/逗号口令模板")
     setter.add_argument("target")
     setter.add_argument("template")
@@ -4210,6 +4697,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.metavar = "{" + ",".join(subparsers.choices) + "}"
     confirm = subparsers.add_parser("confirm-delivery", help=argparse.SUPPRESS)
     subparsers._choices_actions.pop()
+    confirm.add_argument("--host", choices=PILOT_HOSTS, default="agy")
     for option in ("cid", "user-turn", "turn-id", "request-id", "terminal", "incarnation", "transcript"):
         confirm.add_argument(f"--{option}", required=True)
     confirm.add_argument("--parent-pid", required=True, type=int)
@@ -4227,7 +4715,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mode":
         return command_mode(args.target)
     if args.command == "hook":
-        return run_hook(args.event)
+        return run_hook(args.event, host=args.host)
     if args.command == "confirm-delivery":
         return command_confirm_delivery(args)
     if args.command == "status":

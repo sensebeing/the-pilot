@@ -14,7 +14,7 @@ skill. Inspect `pilot --help` and subcommand help for current argument syntax.
 - `,1`, `,2`, `,3 [context]` select the visible next-step candidates.
 - `,rr [focus]` runs a single-wave Anchor 0 re-review in the active main session and clears any active `,loop` state.
 - `,loop [1-5] [goal]` arms bounded multi-wave convergence (default `3` waves, max `5`); `,loop status` inspects progress and `,loop off` (aliases `stop`, `cancel`) disarms it. Loop state persists across ordinary `{"scene": "NONE"}` worker waits and re-injects `<pilot_loop_context>` on wave entry or compaction.
-- `pilot sync` refreshes scene guidance after editing installed scene files.
+- `pilot sync` refreshes scene guidance in `GEMINI.md` and (on the default install when `~/.codex/AGENTS.md` has managed scenes markers) `~/.codex/AGENTS.md` after editing installed scene files.
 - `pilot set <shortcut> <template>` persists a shortcut template preference.
 - `pilot distill [--days 7] [--max-sessions 80] --json` scans the last 7 days of
   local agent chat logs (Antigravity, Claude Code, Codex, Cursor) to identify
@@ -46,10 +46,11 @@ Do not invent authorization from a scene or change existing write safety gates.
 
 Runtime commands select the installation with `THE_PILOT_GEMINI_DIR`.
 For tests use a temporary root. Never use real user directories as fixtures.
-Global files stay project-neutral. `PreInvocation` reads the nearest
-`.pilot/project.json` above the active workspace and applies its shortcut entries
-and comma aliases in memory for that turn. Follow the repository's instructions,
-runbooks and authorized skills for delivery and closeout.
+Global files stay project-neutral. `PreInvocation` (Antigravity) and
+`UserPromptSubmit` (Codex CLI) read the nearest `.pilot/project.json` above the
+active workspace and apply its shortcut entries and comma aliases in memory for
+that turn. Follow the repository's instructions, runbooks and authorized skills
+for delivery and closeout.
 Re-running `pilot apply` preserves the installed `profile.json` preferences.
 Use `pilot apply --upgrade` to recompile and remove any obsolete project snapshot.
 The Pilot does not dispatch network work or run background Dealer daemons.

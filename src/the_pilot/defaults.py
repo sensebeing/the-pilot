@@ -5,6 +5,7 @@ from pathlib import Path
 from .assets.runtime import (
     AGENT_LABELS,
     ORCA_AGENT_IDS,
+    PILOT_HOSTS,
     UNIVERSAL_ENTRY_KEYS,
     UNIVERSAL_ENTRY_SPECS,
     WORKER_AGENT_ALIASES,
@@ -19,6 +20,12 @@ LEGACY_PROFILE_SCHEMA = "orca-autopilot-profile/v1"
 PILOT_SUBDIR = Path("config") / "the-pilot"
 
 LEGACY_AUTOPILOT_SUBDIR = Path("config") / "autopilot"
+
+CLAUDE_GUIDANCE_SUBPATH = Path(".claude") / "CLAUDE.md"
+
+CODEX_AGENTS_SUBPATH = Path(".codex") / "AGENTS.md"
+
+CODEX_HOOKS_SUBPATH = Path(".codex") / "hooks.json"
 
 ENGINE_NAME = "runtime.py"
 
