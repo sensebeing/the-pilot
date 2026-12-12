@@ -182,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply_parser.add_argument("--mode", choices=MODES)
     apply_parser.add_argument("--max-turns", type=int)
+    apply_parser.add_argument("--coordinator-agent")
     apply_parser.add_argument("--worker-agents")
     apply_parser.add_argument(
         "--worker-model", dest="worker_models", action="append", metavar="AGENT=MODEL[:EFFORT]",
@@ -373,6 +374,7 @@ def _apply_unlocked(args: argparse.Namespace) -> dict[str, Any]:
         "mode": bundle.profile_json["pilot"]["mode"],
         "max_consecutive_auto_turns": bundle.profile_json["pilot"]["max_consecutive_auto_turns"],
         "deliver_strategy": bundle.profile_json["scenes"]["deliver_strategy"],
+        "coordinator_agent": bundle.profile_json["orchestration"]["coordinator_agent"],
         "worker_agents": bundle.profile_json["orchestration"]["worker_agents"],
         "worker_models": bundle.profile_json["orchestration"].get("worker_models", {}),
         "review_agents": bundle.profile_json["orchestration"]["review_agents"],
@@ -1251,6 +1253,7 @@ def self_update(args: argparse.Namespace) -> dict[str, Any]:
                 apply_args.upgrade = True
                 apply_args.profile = None
                 apply_args.preset = apply_args.mode = apply_args.max_turns = None
+                apply_args.coordinator_agent = None
                 apply_args.worker_agents = apply_args.review_agents = apply_args.scenes = None
                 apply_args.worker_models = None
                 apply_args.deliver_strategy = apply_args.entry_shortcuts = None
@@ -1419,6 +1422,8 @@ def overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("pilot", {})["mode"] = args.mode
     if args.max_turns is not None:
         overrides.setdefault("pilot", {})["max_consecutive_auto_turns"] = args.max_turns
+    if args.coordinator_agent is not None:
+        overrides.setdefault("orchestration", {})["coordinator_agent"] = args.coordinator_agent
     if args.worker_agents is not None:
         overrides.setdefault("orchestration", {})["worker_agents"] = split_list(args.worker_agents)
     if args.worker_models:
@@ -1576,7 +1581,11 @@ def has_pilot_hook_group(hooks_path: Path) -> bool:
 
 def missing_cli_warnings(profile: dict[str, Any]) -> list[str]:
     warnings = []
-    agents = profile["orchestration"]["worker_agents"] + profile["orchestration"]["review_agents"]
+    agents = [
+        profile["orchestration"]["coordinator_agent"],
+        *profile["orchestration"]["worker_agents"],
+        *profile["orchestration"]["review_agents"],
+    ]
     for name in dict.fromkeys(agents):
         if not shutil.which(name):
             warnings.append(f"未在 PATH 上找到 `{name}`；编排/审查命令需要队友自行安装")

@@ -202,7 +202,7 @@ A pending question or draft uses a neutral title to protect the input from deliv
 
 | Dimension | Profile keys | Supported values and defaults | What it governs |
 | --- | --- | --- | --- |
-| 1. Orchestration | `coordinator_agent`<br>`worker_agents`<br>`review_agents` | Coordinator: `agy` (alias `antigravity`)<br>Workers: `["codex", "claude"]` or `["claude", "codex"]`<br>Reviewers: `["codex", "claude", "agy"]` | Tier-1 native AGY Coordinator (design & review) vs. Tier-2 Dispatched Workers (branch implementation), child-worktree isolation, cross-repo callbacks, and worker priority. |
+| 1. Orchestration | `coordinator_agent`<br>`worker_agents`<br>`review_agents` | Coordinator: `agy` (alias `antigravity`, default) or `codex`<br>Workers: `["codex", "claude"]` or `["claude", "codex"]`<br>Reviewers: `["codex", "claude", "agy"]` | Tier-1 native AGY or Codex Coordinator (design & review) vs. Tier-2 Dispatched Workers (branch implementation), child-worktree isolation, cross-repo callbacks, and worker priority. |
 | 2. Pilot | `mode`<br>`max_consecutive_auto_turns` | Mode: `gate` \| `confirm` \| `off`<br>Turn cap: `1..50` (default `8`) | Whether `gate=auto` turns submit automatically or fall back to prefill once consecutive auto turns hit the cap. |
 | 3. Scenes | `enabled_scenes`<br>`deliver_strategy`<br>`guardrails` | Strategies: `merge_dev_e2e` \| `merge_dev_only` \| `local_verify_only` | Which of the 4 scenes are active, what delivery steps are generated, and custom per-scene quality guardrails. |
 | 4. Shortcuts | `enabled_entry`<br>`custom_entry`<br>`custom_comma`<br>`template_overrides` | Universal entries: `r`, `rt`, `d`, `pull`<br>Plus project entries and custom aliases | Short aliases expanded on `PreInvocation` into full review, design, or workflow prompts. |
@@ -240,7 +240,7 @@ Check update status anytime via `pilot status --json` (`auto_update` field) or t
 | --- | --- |
 | `pilot probe --json` | Read-only discovery of installed profile and available agent CLIs (`codex`, `claude`, `agy`). |
 | `pilot distill [--days 7] [--max-sessions 80] --json` | Read-only distillation of recent local agent chat logs (`antigravity`, `claude`, `codex`, `cursor`) into recurring prompt patterns and pipeline health diagnostics. |
-| `pilot apply [--preset <name>] [--profile <json>] [--upgrade] --json` | Compile and atomically install `<gemini-dir>/config/the-pilot/runtime.py`, `profile.json`, `config.json`, `scenes/*.md`, the `GEMINI.md` block, the `the-pilot` Hook group, and the default-home shell block. Installed preferences are preserved unless `--preset` or `--profile` is given. |
+| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | Compile and atomically install `<gemini-dir>/config/the-pilot/runtime.py`, `profile.json`, `config.json`, `scenes/*.md`, the `GEMINI.md` block, the `the-pilot` Hook group, and the default-home shell block. Installed preferences are preserved unless `--preset` or `--profile` is given. |
 | `pilot self-update [--project-only] --json` | Pull clean `main`, refresh CLI and skill symlinks, and recompile under an exclusive lock. `--project-only` runs the local hook sync and can schedule a background update. |
 | `pilot status --json` | Verify installation health, active mode, worker priority, `auto_update` status, and artifact drift, including the default-home shell block. |
 | `pilot uninstall --json` | Remove managed files, `GEMINI.md` and shell blocks, and Hook entries while preserving unrelated user config and shell startup files. |

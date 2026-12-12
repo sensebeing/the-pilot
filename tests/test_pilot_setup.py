@@ -577,12 +577,19 @@ class CompilerTest(unittest.TestCase):
 
     def test_coordinator_agent_normalizes_and_legacy_profiles_default_to_agy(self) -> None:
         # Failure means an installed profile without coordinator_agent stops
-        # validating, or a non-AGY value silently becomes the Tier-1 primary.
+        # validating, codex/agy aliases fail to normalize, or an unsupported
+        # agent silently becomes the Tier-1 primary.
         legacy = copy.deepcopy(self.base)
         legacy["orchestration"].pop("coordinator_agent", None)
         normalized = resolve_profile(legacy, preset=None)
         self.assertEqual(normalized["orchestration"]["coordinator_agent"], "agy")
-        for value in ("agy", "antigravity", " Antigravity "):
+        for value, expected in (
+            ("agy", "agy"),
+            ("antigravity", "agy"),
+            (" Antigravity ", "agy"),
+            ("codex", "codex"),
+            (" Codex ", "codex"),
+        ):
             with self.subTest(value=value):
                 profile = resolve_profile(
                     self.base,
@@ -590,9 +597,9 @@ class CompilerTest(unittest.TestCase):
                     overrides={"orchestration": {"coordinator_agent": value}},
                 )
                 self.assertEqual(
-                    profile["orchestration"]["coordinator_agent"], "agy"
+                    profile["orchestration"]["coordinator_agent"], expected
                 )
-        for value in ("claude", "codex", "gemini", ""):
+        for value in ("claude", "gemini", ""):
             with self.subTest(value=value):
                 with self.assertRaises(ProfileError):
                     resolve_profile(
@@ -718,6 +725,64 @@ class CompilerTest(unittest.TestCase):
                         self.base,
                         preset=None,
                         overrides={"orchestration": {"worker_agents": target}},
+                    )
+                )
+                self.assertEqual(
+                    runtime.update_orchestration_guidance(block, target), expected
+                )
+
+    def test_codex_coordinator_guidance_omits_agy_directives_and_survives_worker_switch(self) -> None:
+        # Failure means selecting codex as Tier-1 coordinator leaks AGY-only
+        # launch instructions into guidance or drifts when `,worker` hot-switches.
+        codex_profile = resolve_profile(
+            self.base,
+            preset="recommended",
+            overrides={"orchestration": {"coordinator_agent": "codex"}},
+        )
+        section = profile_compiler.render_orchestration_section(codex_profile)
+        for required in (
+            "Tier-1 主会话",
+            "原生 **Codex**（`codex`，默认模型与账号由本机 `~/.codex/config.toml` / Magpie 配置管理）。",
+            "**严禁以 `claude`/`agy` 启动或降级充当 Tier-1 主会话**。",
+            "主会话从业务目标零基推导最简领域模型并严格评审",
+        ):
+            self.assertIn(required, section)
+        for forbidden in (
+            "agy --dangerously-skip-permissions",
+            "agy-switch",
+            "trustedWorkspaces",
+            "magpie agy",
+            "严禁以 `claude`/`codex` 启动或降级充当 Tier-1 主会话",
+        ):
+            self.assertNotIn(forbidden, section)
+
+        for initial, target in (
+            (["claude", "codex"], ["codex", "claude"]),
+            (["claude", "codex"], ["agy", "codex", "claude"]),
+        ):
+            with self.subTest(initial=initial, target=target):
+                block = profile_compiler.render_orchestration_block(
+                    resolve_profile(
+                        self.base,
+                        preset=None,
+                        overrides={
+                            "orchestration": {
+                                "coordinator_agent": "codex",
+                                "worker_agents": initial,
+                            }
+                        },
+                    )
+                )
+                expected = profile_compiler.render_orchestration_block(
+                    resolve_profile(
+                        self.base,
+                        preset=None,
+                        overrides={
+                            "orchestration": {
+                                "coordinator_agent": "codex",
+                                "worker_agents": target,
+                            }
+                        },
                     )
                 )
                 self.assertEqual(
@@ -7971,6 +8036,55 @@ class GlobalGuidanceTest(unittest.TestCase):
         upgraded = read_json(profile_path)
         self.assertEqual(upgraded["orchestration"]["coordinator_agent"], "agy")
 
+    def test_apply_coordinator_agent_codex_syncs_global_guidance_without_drift(self) -> None:
+        # Failure means `pilot apply --coordinator-agent codex` fails to persist
+        # or report codex, leaves GEMINI.md/CLAUDE.md/AGENTS.md out of sync, or
+        # omits the Tier-1 coordinator from missing-CLI warnings.
+        self.seed_guidance()
+        report = self.default_apply("--preset", "recommended", "--coordinator-agent", "codex")
+        self.assertEqual(report["coordinator_agent"], "codex")
+
+        persisted = read_json(self.gemini / PROFILE_REL)
+        self.assertEqual(persisted["orchestration"]["coordinator_agent"], "codex")
+
+        expected_section = profile_compiler.render_orchestration_section(persisted)
+        expected_block = profile_compiler.render_orchestration_block(persisted)
+        gemini_text = (self.gemini / GEMINI_REL).read_text(encoding="utf-8")
+        self.assertIn(expected_section, gemini_text)
+        for forbidden in ("agy-switch", "trustedWorkspaces", "magpie agy"):
+            self.assertNotIn(forbidden, gemini_text)
+
+        for path, original in self.guidance.items():
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(original, text)
+            self.assertIn(expected_block, text)
+            for forbidden in ("agy-switch", "trustedWorkspaces", "magpie agy"):
+                self.assertNotIn(forbidden, text)
+
+        status_result = run_setup_default(self.root, "status")
+        self.assertEqual(status_result.returncode, 0, status_result.stderr)
+        self.assertEqual(json.loads(status_result.stdout)["drift"], [])
+
+        codex_only_coordinator = {
+            **persisted,
+            "orchestration": {
+                **persisted["orchestration"],
+                "coordinator_agent": "codex",
+                "worker_agents": ["claude"],
+                "review_agents": ["claude"],
+            },
+        }
+        with mock.patch.object(
+            installer.shutil,
+            "which",
+            side_effect=lambda name: "" if name == "codex" else f"/usr/bin/{name}",
+        ):
+            warnings = installer.missing_cli_warnings(codex_only_coordinator)
+        self.assertTrue(
+            any("`codex`" in warning for warning in warnings),
+            warnings,
+        )
+
     def strip_managed_blocks(self) -> None:
         for path in self.guidance:
             path.write_text(
@@ -8157,6 +8271,34 @@ class GlobalGuidanceTest(unittest.TestCase):
                 profile_compiler.ORCHESTRATION_BEGIN,
                 path.read_text(encoding="utf-8"),
             )
+
+    def test_self_update_without_checkout_preserves_codex_coordinator(self) -> None:
+        # Failure means self_update's synthetic apply Namespace omits
+        # coordinator_agent (raising AttributeError) or resets codex to agy.
+        self.seed_guidance()
+        self.default_apply("--preset", "recommended", "--coordinator-agent", "codex")
+        self.strip_managed_blocks()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "THE_PILOT_GEMINI_DIR": "",
+                "ORCA_AUTOPILOT_GEMINI_DIR": "",
+                "THE_PILOT_DISABLE_AUTO_UPDATE": "1",
+            },
+        ), mock.patch.object(
+            installer, "_discover_checkout", return_value=(None, False)
+        ):
+            args = installer.build_parser().parse_args(
+                ["self-update", "--local-only", "--json"]
+            )
+            report = installer.self_update(args)
+        self.assertEqual(report["status"], "skipped_no_source", report)
+        persisted = read_json(self.gemini / PROFILE_REL)
+        self.assertEqual(persisted["orchestration"]["coordinator_agent"], "codex")
+        expected_block = profile_compiler.render_orchestration_block(persisted)
+        for path in self.guidance:
+            self.assertIn(expected_block, path.read_text(encoding="utf-8"))
 
     def test_self_update_home_dir_is_not_a_guidance_root(self) -> None:
         # Failure means `self-update --home-dir` (documented as the skill-link
