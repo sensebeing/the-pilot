@@ -728,7 +728,7 @@ def _codex_hooks_status(
                 existing, str(engine_path)
             )
             has_residual = installed or (
-                profile_compiler.strip_codex_hooks_json(existing) != existing
+                not installed_profile and profile_compiler.has_any_codex_pilot_hook(existing)
             )
         except (SetupError, ValueError) as exc:
             drift.append(f"{CODEX_HOOKS_SUBPATH.as_posix()} 异常：{exc}")

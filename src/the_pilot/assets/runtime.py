@@ -81,7 +81,23 @@ WORKER_AGENT_ALIASES = {
 }
 ORCA_AGENT_IDS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
 PILOT_HOSTS = ("agy", "codex")
+HOST_QUESTION_TOOLS = {
+    "agy": "`ask_question`",
+    "codex": "`request_user_input` / `request_user_input_async`",
+}
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "agy": "AGY"}
+
+
+def host_question_tool(host: str = "agy") -> str:
+    """Return the live interactive question tool reference for ``host``."""
+    return HOST_QUESTION_TOOLS.get(host, HOST_QUESTION_TOOLS["agy"])
+
+
+def adapt_guidance_for_host(text: str, host: str = "agy") -> str:
+    """Adapt rendered guidance text to ``host``'s live question tool."""
+    if host == "agy":
+        return text
+    return text.replace(HOST_QUESTION_TOOLS["agy"], host_question_tool(host))
 WORKER_EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 WORKER_TARGETS = (*WORKER_AGENT_ALIASES, "status")
 MODES = ("gate", "confirm", "off")
@@ -374,13 +390,14 @@ def _render_re_review_prompt(focus: str) -> str:
     )
 
 
-def _render_loop_start_prompt(max_waves: int, goal: str) -> str:
+def _render_loop_start_prompt(max_waves: int, goal: str, *, host: str = "agy") -> str:
     goal_text = goal or "沿用本会话原始主题与 Anchor 0"
+    question_tool = host_question_tool(host)
     return (
         f"【Pilot 多波收敛 `,loop` 已启动 — 第 1/{max_waves} 波】\n"
         f"- 锚定目标：{goal_text}\n"
         "请基于当前最新代码或运行态开启第 1 波完整穿透审查与收敛（不要复述历史流水账）：\n"
-        '1. 派发 Orca 子工作区等待唤醒或等待外部回复时，照常输出 `<!-- pilot: {"scene": "NONE"} -->`（保留循环状态）；遇需用户拍板的 B 类决策时主动调用 `ask_question`。\n'
+        f'1. 派发 Orca 子工作区等待唤醒或等待外部回复时，照常输出 `<!-- pilot: {{"scene": "NONE"}} -->`（保留循环状态）；遇需用户拍板的 B 类决策时主动调用 {question_tool}。\n'
         '2. 确认已无实质问题或仅剩极轻边角微瑕，或本波已达末波完成收尾时，列出依据并输出 `<!-- pilot: {"scene": "NONE", "loop": "done"} -->` 结束循环。\n'
         '3. 本波确有实质改动并完成四阶段收尾且仍有剩余波次时，输出 `<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "开启下一波全量复审与收敛"} -->` 推进下一波。'
     )
@@ -3393,7 +3410,7 @@ def handle_prompt_entry(payload: dict[str, Any], *, host: str = "agy") -> dict[s
                         max_waves=max_waves,
                         has_goal=bool(goal),
                     )
-                    message = _render_loop_start_prompt(max_waves, goal)
+                    message = _render_loop_start_prompt(max_waves, goal, host=host)
             if not committed and not save_state(conversation_id, state):
                 log_event("pre_state_save_failed", cid=conversation_id)
             return _format_injection(
@@ -3858,18 +3875,12 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
                     cid=conversation_id,
                     turn_id=turn_id,
                 )
+                tool_label = host_question_tool(host).replace("`", "")
                 reason = (
-                    "上一条回复在冒号引导语处提前结束，既未发出 request_user_input / request_user_input_async 工具调用，"
-                    "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 request_user_input / request_user_input_async "
+                    f"上一条回复在冒号引导语处提前结束，既未发出 {tool_label} 工具调用，"
+                    f"也未输出回合结束标签。若需向用户确认问题，请立即直接调用 {tool_label} "
                     "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
                     "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
-                    if host == "codex"
-                    else (
-                        "上一条回复在冒号引导语处提前结束，既未发出 ask_question 工具调用，"
-                        "也未输出回合结束标签。若需向用户确认问题，请立即直接调用 ask_question "
-                        "工具（不要重复已输出的正文，同一步不写 pilot 标签）；若无需提问，"
-                        "请补齐收束结论与末尾 <!-- pilot: ... --> 标签。"
-                    )
                 )
                 return (
                     {
@@ -4312,7 +4323,8 @@ def command_sync() -> int:
                         print(".codex/AGENTS.md 的场景托管标记缺失、重复或顺序错误。", file=sys.stderr)
                         return 2
                     c_begin, c_end_marker, c_start, c_end = codex_bounds
-                    c_inner = f"{c_begin}\n\n{rendered_scenes}\n\n{c_end_marker}"
+                    codex_scenes = adapt_guidance_for_host(rendered_scenes, "codex")
+                    c_inner = f"{c_begin}\n\n{codex_scenes}\n\n{c_end_marker}"
                     codex_merged = codex_text[:c_start] + c_inner + codex_text[c_end + len(c_end_marker):]
                     if codex_merged != codex_text:
                         codex_update = (codex_agents_path, codex_merged)

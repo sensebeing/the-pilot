@@ -10,6 +10,7 @@ from typing import Any
 from .assets.runtime import (
     AGENT_LABELS,
     INTERACTIVE_PICKER_HOOK_MATCHER,
+    adapt_guidance_for_host,
     entry_comma_command,
     format_agent_order,
     format_worker_executor_clause,
@@ -46,6 +47,11 @@ CODEX_HOOK_STATUS_MESSAGES = {
     "UserPromptSubmit": "Turn Pilot: expanding prompt",
     "Stop": "Turn Pilot: checking next step",
 }
+
+CODEX_HOOK_TRUST_SHIFT_ERROR = (
+    "Codex hooks.json 中 Turn Pilot Hook 后存在其他 Hook，移除或去重会改变其 /hooks 信任索引，"
+    "已拒绝修改；请先手动调整 hooks.json 顺序后重试"
+)
 
 _COORDINATOR_TIER1_CLAUSES: dict[str, str] = {
     "agy": (
@@ -338,8 +344,9 @@ def strip_orchestration_md(existing: str) -> str:
 
 
 def merge_codex_agents_md(existing: str, block: str) -> str:
-    """Install the full profile block into Codex AGENTS.md, migrating orchestration."""
+    """Install the Codex-adapted profile block into AGENTS.md, migrating orchestration."""
     text = existing or ""
+    adapted = adapt_guidance_for_host(block, "codex")
     profile_bounds = _block_bounds(text)
     orch_bounds = _orchestration_block_bounds(text)
     if profile_bounds is not None and orch_bounds is not None:
@@ -347,9 +354,9 @@ def merge_codex_agents_md(existing: str, block: str) -> str:
             "AGENTS.md 同时包含 THE_PILOT_PROFILE 与 THE_PILOT_ORCHESTRATION 托管块；请先清理其中一个后重试"
         )
     if profile_bounds is not None:
-        return merge_gemini_md(text, block)
+        return merge_gemini_md(text, adapted)
     _assert_scenes_markers_managed(text, None)
-    rendered = block if block.endswith("\n") else block + "\n"
+    rendered = adapted if adapted.endswith("\n") else adapted + "\n"
     if orch_bounds is not None:
         start, end = orch_bounds
         suffix = text[end:]
@@ -689,8 +696,27 @@ def _validated_codex_event_groups(hooks_map: dict[str, Any], event: str) -> list
     return groups
 
 
+def _non_pilot_hook_coordinates(
+    groups: list[dict[str, Any]],
+) -> list[tuple[int, int, dict[str, Any]]]:
+    """Return ``(group_idx, hook_idx, entry)`` for every non-pilot hook entry."""
+    coords: list[tuple[int, int, dict[str, Any]]] = []
+    for group_idx, group in enumerate(groups):
+        for hook_idx, entry in enumerate(group.get("hooks") or []):
+            if not _is_codex_pilot_hook_entry(entry):
+                coords.append((group_idx, hook_idx, entry))
+    return coords
+
+
+def _assert_non_pilot_coordinates_preserved(
+    before_groups: list[dict[str, Any]], after_groups: list[dict[str, Any]],
+) -> None:
+    if _non_pilot_hook_coordinates(before_groups) != _non_pilot_hook_coordinates(after_groups):
+        raise ValueError(CODEX_HOOK_TRUST_SHIFT_ERROR)
+
+
 def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[str, Any]:
-    """Append or update Turn Pilot Codex hooks without reordering existing entries."""
+    """Append or update Turn Pilot Codex hooks without shifting any other hook's trust index."""
     registry, hooks_map = _validated_codex_hooks_root(existing)
     for event in CODEX_HOOK_EVENTS:
         groups = _validated_codex_event_groups(hooks_map, event)
@@ -715,12 +741,13 @@ def merge_codex_hooks_json(existing: dict[str, Any], engine_path: str) -> dict[s
             updated.append(group)
         if not placed:
             updated.append(desired)
+        _assert_non_pilot_coordinates_preserved(groups, updated)
         hooks_map[event] = updated
     return registry
 
 
 def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
-    """Remove only Turn Pilot hook entries from Codex hooks.json, preserving indices."""
+    """Remove Turn Pilot hook entries only when all other hooks keep their trust indices."""
     if not existing or "hooks" not in existing:
         return _copy_mapping(existing, "codex hooks registry") if existing else {}
     registry, hooks_map = _validated_codex_hooks_root(existing)
@@ -744,11 +771,28 @@ def strip_codex_hooks_json(existing: dict[str, Any]) -> dict[str, Any]:
                 cleaned_group = dict(group)
                 cleaned_group["hooks"] = remaining
                 updated.append(cleaned_group)
+        _assert_non_pilot_coordinates_preserved(groups, updated)
         if removed_any and not updated:
             hooks_map.pop(event, None)
         else:
             hooks_map[event] = updated
     return registry
+
+
+def has_any_codex_pilot_hook(existing: dict[str, Any]) -> bool:
+    """Return True when Codex hooks.json still contains any Turn Pilot hook entry."""
+    if not existing or "hooks" not in existing:
+        return False
+    _, hooks_map = _validated_codex_hooks_root(existing)
+    for event in CODEX_HOOK_EVENTS:
+        groups = _validated_codex_event_groups(hooks_map, event)
+        if any(
+            _is_codex_pilot_hook_entry(entry)
+            for group in groups
+            for entry in (group.get("hooks") or [])
+        ):
+            return True
+    return False
 
 
 def has_codex_pilot_hooks(existing: dict[str, Any], engine_path: str) -> tuple[bool, bool]:

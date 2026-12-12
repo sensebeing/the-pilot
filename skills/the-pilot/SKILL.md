@@ -40,8 +40,10 @@ next wave under the runtime's hard wave cap, or `"loop": "done"` (only with
 pre-rename `<!-- autopilot: ... -->` tags are also accepted). Earlier prose
 and code examples are not candidates.
 When a Class B design or boundary choice needs user approval, proactively call
-`ask_question` with clear context, option trade-offs, and recommendation rationale
-instead of listing options in plain text behind `gate=pause`.
+the host's interactive question tool (`ask_question` on Antigravity;
+`request_user_input` / `request_user_input_async` on Codex CLI) with clear
+context, option trade-offs, and recommendation rationale instead of listing
+options in plain text behind `gate=pause`.
 Do not invent authorization from a scene or change existing write safety gates.
 
 Runtime commands select the installation with `THE_PILOT_GEMINI_DIR`.

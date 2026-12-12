@@ -8070,9 +8070,10 @@ class GlobalGuidanceTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn(original, text)
             if path.name == "AGENTS.md":
-                self.assertIn(expected_section, text)
+                self.assertIn(runtime.adapt_guidance_for_host(expected_section, "codex"), text)
                 self.assertIn(profile_compiler.GEMINI_BEGIN, text)
                 self.assertIn(profile_compiler.SCENES_BEGIN, text)
+                self.assertNotIn("ask_question", text)
             else:
                 self.assertIn(expected_block, text)
             for forbidden in ("agy-switch", "trustedWorkspaces", "magpie agy"):
@@ -8322,7 +8323,8 @@ class GlobalGuidanceTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             if path.name == "AGENTS.md":
                 self.assertIn(profile_compiler.GEMINI_BEGIN, text)
-                self.assertIn(expected_section, text)
+                self.assertIn(runtime.adapt_guidance_for_host(expected_section, "codex"), text)
+                self.assertNotIn("ask_question", text)
             else:
                 self.assertIn(expected_block, text)
 
@@ -9109,7 +9111,7 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         bundle = compile_bundle(profile)
         orch_block = profile_compiler.render_orchestration_block(profile)
 
-        # Fresh user prose + idempotent re-merge.
+        # Fresh user prose + idempotent re-merge + Codex live question tool adaptation.
         user_prose = (
             "# Personal Codex Rules\n\n"
             "<!-- BEGIN PERSONAL_PILOT_SHORTCUTS -->\nCustom user shortcuts.\n<!-- END PERSONAL_PILOT_SHORTCUTS -->\n"
@@ -9118,6 +9120,8 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         self.assertIn(user_prose.strip(), merged)
         self.assertIn(profile_compiler.GEMINI_BEGIN, merged)
         self.assertIn(profile_compiler.SCENES_BEGIN, merged)
+        self.assertIn("`request_user_input` / `request_user_input_async`", merged)
+        self.assertNotIn("ask_question", merged)
         self.assertEqual(profile_compiler.merge_codex_agents_md(merged, bundle.gemini_block), merged)
 
         # In-place migration from THE_PILOT_ORCHESTRATION preserves surrounding prose.
@@ -9206,19 +9210,40 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         self.assertEqual(profile_compiler.has_codex_pilot_hooks(merged, engine_a), (True, True))
         self.assertEqual(profile_compiler.has_codex_pilot_hooks(merged, engine_b), (True, False))
 
-        # Updating engine path + deduplicating duplicate pilot group preserves index 1.
-        with_dup = copy.deepcopy(merged)
-        with_dup["hooks"]["Stop"].append(copy.deepcopy(merged["hooks"]["Stop"][1]))
+        # Updating engine path in place preserves both preceding (0) and following (2) hooks.
         custom_after = {"hooks": [{"type": "command", "command": "/usr/local/bin/custom-hook"}]}
-        with_dup["hooks"]["Stop"].append(custom_after)
-        updated = profile_compiler.merge_codex_hooks_json(with_dup, engine_b)
-        self.assertEqual(updated["hooks"]["Stop"][0], orca_stop)
-        self.assertEqual(updated["hooks"]["Stop"][2], custom_after)
-        self.assertIn(shlex.quote(str(Path(engine_b).resolve())), updated["hooks"]["Stop"][1]["hooks"][0]["command"])
-        self.assertEqual(profile_compiler.has_codex_pilot_hooks(updated, engine_b), (True, True))
+        with_trailing_custom = copy.deepcopy(merged)
+        with_trailing_custom["hooks"]["Stop"].append(custom_after)
+        updated_in_place = profile_compiler.merge_codex_hooks_json(with_trailing_custom, engine_b)
+        self.assertEqual(updated_in_place["hooks"]["Stop"][0], orca_stop)
+        self.assertEqual(updated_in_place["hooks"]["Stop"][2], custom_after)
+        self.assertIn(
+            shlex.quote(str(Path(engine_b).resolve())),
+            updated_in_place["hooks"]["Stop"][1]["hooks"][0]["command"],
+        )
+        self.assertEqual(profile_compiler.has_codex_pilot_hooks(updated_in_place, engine_b), (True, True))
 
-        # Stripping removes pilot groups (and pilot entries in mixed groups) while preserving others.
-        mixed = {
+        # Trailing duplicate pilot group after custom can be safely deduplicated without shifting custom (index 2).
+        with_trailing_dup = copy.deepcopy(with_trailing_custom)
+        with_trailing_dup["hooks"]["Stop"].append(copy.deepcopy(merged["hooks"]["Stop"][1]))
+        deduped_trailing = profile_compiler.merge_codex_hooks_json(with_trailing_dup, engine_b)
+        self.assertEqual(deduped_trailing["hooks"]["Stop"][0], orca_stop)
+        self.assertEqual(deduped_trailing["hooks"]["Stop"][2], custom_after)
+        self.assertEqual(len(deduped_trailing["hooks"]["Stop"]), 3)
+
+        # Duplicate pilot group BEFORE custom would shift custom from index 3 to 2 -> MUST fail closed.
+        with_shifting_dup = copy.deepcopy(merged)
+        with_shifting_dup["hooks"]["Stop"].append(copy.deepcopy(merged["hooks"]["Stop"][1]))
+        with_shifting_dup["hooks"]["Stop"].append(custom_after)
+        with self.assertRaises(ValueError):
+            profile_compiler.merge_codex_hooks_json(with_shifting_dup, engine_b)
+
+        # Stripping a pilot group BEFORE custom would shift custom from index 2 to 1 -> MUST fail closed.
+        with self.assertRaises(ValueError):
+            profile_compiler.strip_codex_hooks_json(with_trailing_custom)
+
+        # Mixed group: trailing pilot entry preserves Orca at (0, 0); leading pilot entry fails closed.
+        mixed_trailing = {
             "hooks": {
                 "UserPromptSubmit": [
                     {"hooks": [orca_prompt["hooks"][0], merged["hooks"]["UserPromptSubmit"][1]["hooks"][0]]}
@@ -9226,9 +9251,21 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
                 "Stop": [merged["hooks"]["Stop"][1]],
             }
         }
-        stripped_mixed = profile_compiler.strip_codex_hooks_json(mixed)
+        stripped_mixed = profile_compiler.strip_codex_hooks_json(mixed_trailing)
         self.assertEqual(stripped_mixed["hooks"]["UserPromptSubmit"], [orca_prompt])
         self.assertNotIn("Stop", stripped_mixed["hooks"])
+        mixed_leading = {
+            "hooks": {
+                "UserPromptSubmit": [
+                    {"hooks": [merged["hooks"]["UserPromptSubmit"][1]["hooks"][0], orca_prompt["hooks"][0]]}
+                ],
+            }
+        }
+        with self.assertRaises(ValueError):
+            profile_compiler.merge_codex_hooks_json(mixed_leading, engine_b)
+        with self.assertRaises(ValueError):
+            profile_compiler.strip_codex_hooks_json(mixed_leading)
+
         stripped_full = profile_compiler.strip_codex_hooks_json(merged)
         self.assertEqual(stripped_full, existing)
 
@@ -9308,6 +9345,22 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         self.assertTrue(any(".codex/hooks.json" in item for item in drift_report["drift"]), drift_report["drift"])
         run_setup_default(self.root, "apply", "--upgrade")
         self.assertEqual(json.loads(run_setup_default(self.root, "status").stdout)["drift"], [])
+
+        # Existing hook AFTER pilot stays healthy during status/upgrade, and uninstall fails closed rather than shifting its trust index.
+        custom_after_hook = {"hooks": [{"type": "command", "command": "/opt/custom/after-pilot.sh"}]}
+        with_after = read_json(codex_hooks_path)
+        with_after["hooks"]["Stop"].append(custom_after_hook)
+        write_json(codex_hooks_path, with_after)
+        after_status = json.loads(run_setup_default(self.root, "status").stdout)
+        self.assertEqual(after_status["drift"], [], after_status["drift"])
+        blocked_uninstall = run_setup_default(self.root, "uninstall")
+        self.assertEqual(blocked_uninstall.returncode, 2)
+        self.assertIn("信任索引", blocked_uninstall.stderr)
+        self.assertTrue((self.gemini / PROFILE_REL).is_file())
+        self.assertEqual(read_json(codex_hooks_path), with_after)
+        # Restore trailing pilot layout so uninstall can cleanly remove pilot hooks.
+        with_after["hooks"]["Stop"].pop()
+        write_json(codex_hooks_path, with_after)
 
         # Missing profile with residual Codex hooks surfaces residual drift symmetrically with shell_env.
         profile_backup = (self.gemini / PROFILE_REL).read_text(encoding="utf-8")
@@ -9474,6 +9527,8 @@ class CodexHostRuntimeTest(unittest.TestCase):
         self.assertIn("--agent codex", worker_ctx)
         loop_ctx = self.additional_context(self.prompt_hook(cid, ",loop 2 检查架构", minimal_rollout, turn_id="t5"))
         self.assertIn("第 1/2 波", loop_ctx)
+        self.assertIn("`request_user_input` / `request_user_input_async`", loop_ctx)
+        self.assertNotIn("ask_question", loop_ctx)
         rr_ctx = self.additional_context(self.prompt_hook(cid, ",rr 边界", minimal_rollout, turn_id="t6"))
         self.assertIn("单波次主题复审", rr_ctx)
         self.assertNotIn("loop", read_state(self.state, cid))
@@ -10073,7 +10128,10 @@ class CodexHostRuntimeTest(unittest.TestCase):
         sync_res = run_default_engine(self.root, default_gemini, self.state, "sync")
         self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
         self.assertIn("Custom Codex sync marker.", (default_gemini / GEMINI_REL).read_text(encoding="utf-8"))
-        self.assertIn("Custom Codex sync marker.", agents_path.read_text(encoding="utf-8"))
+        synced_agents = agents_path.read_text(encoding="utf-8")
+        self.assertIn("Custom Codex sync marker.", synced_agents)
+        self.assertIn("`request_user_input` / `request_user_input_async`", synced_agents)
+        self.assertNotIn("ask_question", synced_agents)
 
         # Re-apply to restore canonical scene, then run `,worker codex` and verify zero drift.
         self.assertEqual(run_setup_default(self.root, "apply", "--upgrade").returncode, 0)
