@@ -40,6 +40,28 @@ from .profile import _copy_mapping, validate_profile
 
 LEGACY_ORCHESTRATION_HEADING = "## 子 Agent 与多任务编排规范（Orca Orchestration："
 
+_COORDINATOR_TIER1_CLAUSES: dict[str, str] = {
+    "agy": (
+        f"原生 **{AGENT_LABELS['agy']}**（`antigravity`），直接 `agy --dangerously-skip-permissions`，"
+        "账户池由 Orca 与 `agy-switch` 管理，禁用 `magpie agy`。"
+        "顶层工作区先登记到 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`。"
+        "**严禁以 `claude`/`codex` 启动或降级充当 Tier-1 主会话**。"
+    ),
+    "codex": (
+        f"原生 **{AGENT_LABELS['codex']}**（`codex`，默认模型与账号由本机 `~/.codex/config.toml` / Magpie 配置管理）。"
+        "**严禁以 `claude`/`agy` 启动或降级充当 Tier-1 主会话**。"
+    ),
+}
+
+
+def _tier1_coordinator_clause(coordinator: str) -> str:
+    clause = _COORDINATOR_TIER1_CLAUSES.get(coordinator)
+    if clause is None:
+        raise ProfileError(
+            f"orchestration.coordinator_agent 必须是 {list(COORDINATOR_AGENTS)} 之一，实际为 {coordinator!r}"
+        )
+    return clause
+
 
 @dataclass(frozen=True)
 class CompiledBundle:
@@ -156,7 +178,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
     coordinator = (
         profile["orchestration"].get("coordinator_agent") or COORDINATOR_AGENTS[0]
     )
-    coordinator_label = AGENT_LABELS[coordinator]
+    tier1_clause = _tier1_coordinator_clause(coordinator)
     priority = format_agent_order(worker_agents)
     primary = format_worker_launch_flags(worker_agents[0], worker_models)
     executor = format_worker_executor_clause(worker_agents, worker_models)
@@ -167,7 +189,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 编排前读 `orca skills get orchestration` 及按需 references。
 
 1. **职责分离**：
-   - **Tier-1 主会话（Coordinator，无 Orca Task ID / Dispatch ID preamble）**：原生 **{coordinator_label}**（`antigravity`），直接 `agy --dangerously-skip-permissions`，账户池由 Orca 与 `agy-switch` 管理，禁用 `magpie agy`。顶层工作区先登记到 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`。**严禁以 `claude`/`codex` 启动或降级充当 Tier-1 主会话**。{HARNESS_ORCHESTRATION_SENTENCE}。排障查同链路历史与端到端拓扑，禁叠黑白名单、局部重试或特判。
+   - **Tier-1 主会话（Coordinator，无 Orca Task ID / Dispatch ID preamble）**：{tier1_clause}{HARNESS_ORCHESTRATION_SENTENCE}。排障查同链路历史与端到端拓扑，禁叠黑白名单、局部重试或特判。
    - **Tier-2 子会话（Dispatched Worker，有 live Task ID / Dispatch ID preamble）**：除极简单改动，实施交 Orca worker。独立分支完成修改、定向测试与秒级本地静态门禁后报 `worker_done`，待主会话零基复审；通过后由 worker 执行模型级 `guard review`、仓库原子合入流程与长构建/部署/探测等待，再 `worker_done` 唤醒。禁止嵌套派工。
 2. **Orca 编排（执行器优先级：{priority}）**：禁用 `invoke_subagent` 和无监督裸终端。先 `orca status --json`，再 `orca orchestration run-create --objective "<目标>" --json` 绑定 Run。{executor}。Task spec 自包含 Target/Contracts/Files/Boundaries/Ownership/Acceptance、业务目标、Anchor 0、最简模型，载明「未经主会话 Review 不得合入或推送 `main`」。
 3. **工作区层级与回调**：

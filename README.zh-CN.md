@@ -196,7 +196,7 @@ Pilot 在同一帧中先写 OSC 7501 活动状态，再写 OSC 2 标题，使 Or
 
 | 定制维度 | Profile 配置键 | 可选值与默认值 | 控制内容 |
 | --- | --- | --- | --- |
-| 1. 主从编排（Orchestration） | `coordinator_agent`<br>`worker_agents`<br>`review_agents` | 主会话：`agy`（兼容 `antigravity`）<br>子会话：`["codex", "claude"]` 或 `["claude", "codex"]`<br>审查：`["codex", "claude", "agy"]` | Tier-1 原生 AGY 主会话（设计/Review）与 Tier-2 派发子会话（分支编码）职责分离、父子工作区隔离、跨仓回调与执行器优先级。 |
+| 1. 主从编排（Orchestration） | `coordinator_agent`<br>`worker_agents`<br>`review_agents` | 主会话：`agy`（兼容 `antigravity`，默认）或 `codex`<br>子会话：`["codex", "claude"]` 或 `["claude", "codex"]`<br>审查：`["codex", "claude", "agy"]` | Tier-1 原生 AGY 或 Codex 主会话（设计/Review）与 Tier-2 派发子会话（分支编码）职责分离、父子工作区隔离、跨仓回调与执行器优先级。 |
 | 2. 自动推进（Pilot） | `mode`<br>`max_consecutive_auto_turns` | 模式：`gate` \| `confirm` \| `off`<br>轮数上限：`1..50`（默认 `8`） | 控制 `gate=auto` 是否自动回车，以及达到连续自动推进上限后回退为仅预填。 |
 | 3. 场景状态机（Scenes） | `enabled_scenes`<br>`deliver_strategy`<br>`guardrails` | 交付策略：`merge_dev_e2e` \| `merge_dev_only` \| `local_verify_only` | 控制启用哪些场景、交付阶段生成哪些验证指令，以及按场景注入自定义质量底线。 |
 | 4. 快捷口令（Shortcuts） | `enabled_entry`<br>`custom_entry`<br>`custom_comma`<br>`template_overrides` | 通用口令：`r`、`rt`、`d`、`pull`<br>外加项目扩展口令与自定义 `,` 别名 | 在 `PreInvocation` 阶段将简短口令展开为完整的架构审查、设计或编排提示词。 |
@@ -234,7 +234,7 @@ Pilot 在同一帧中先写 OSC 7501 活动状态，再写 OSC 2 标题，使 Or
 | --- | --- |
 | `pilot probe --json` | 只读探测已安装的个人偏好与本机可用的 Agent CLI（`codex`、`claude`、`agy`）。 |
 | `pilot distill [--days 7] [--max-sessions 80] --json` | 只读扫描最近 N 天多 Agent 聊天记录（`antigravity`、`claude`、`codex`、`cursor`），提炼重复输入模式与流水线健康度诊断。 |
-| `pilot apply [--preset <name>] [--profile <json>] [--upgrade] --json` | 编译并原子安装 `<gemini-dir>/config/the-pilot/runtime.py`、`profile.json`、`config.json`、`scenes/*.md`、`GEMINI.md` 托管块、`the-pilot` Hook 组及默认 Home 的 Shell 托管块。仅在显式传入 `--preset` 或 `--profile` 时替换已安装的个人偏好。 |
+| `pilot apply [--preset <name>] [--profile <json>] [--coordinator-agent <agy\|codex>] [--upgrade] --json` | 编译并原子安装 `<gemini-dir>/config/the-pilot/runtime.py`、`profile.json`、`config.json`、`scenes/*.md`、`GEMINI.md` 托管块、`the-pilot` Hook 组及默认 Home 的 Shell 托管块。仅在显式传入 `--preset` 或 `--profile` 时替换已安装的个人偏好。 |
 | `pilot self-update [--project-only] --json` | 在文件排他锁下快进 `main`、刷新 CLI 和技能软链，并重新编译。`--project-only` 执行钩子的本地热同步，可安排后台更新。 |
 | `pilot status --json` | 检查安装完整性、当前模式、执行器优先级、`auto_update` 状态与产物漂移，包括默认 Home 的 Shell 托管块。 |
 | `pilot uninstall --json` | 移除托管文件、`GEMINI.md` 与 Shell 托管块及 Hook 条目，保留其他用户配置和 Shell 启动文件。 |

@@ -36,7 +36,7 @@ MODES = ("gate", "confirm", "off")
 
 REVIEW_AGENT_ORDER = ("codex", "claude", "agy")
 
-COORDINATOR_AGENTS = ("agy",)
+COORDINATOR_AGENTS = ("agy", "codex")
 
 COORDINATOR_AGENT_ALIASES = {
     alias: agent for alias, agent in WORKER_AGENT_ALIASES.items() if agent in COORDINATOR_AGENTS

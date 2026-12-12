@@ -246,7 +246,7 @@ def _coordinator_agent(value: Any) -> str:
 
     Installed profiles written before the two-tier contract carry no
     ``coordinator_agent``; they must keep validating while normalizing to the
-    one supported native coordinator.
+    default native coordinator (``agy``).
     """
     if value is None:
         return COORDINATOR_AGENTS[0]
@@ -256,7 +256,7 @@ def _coordinator_agent(value: Any) -> str:
             return normalized
     raise ProfileError(
         f"orchestration.coordinator_agent 必须是 {list(COORDINATOR_AGENTS)} 之一"
-        f"（兼容 'antigravity'），实际为 {value!r}"
+        f"（'agy' 兼容 'antigravity'），实际为 {value!r}"
     )
 
 
