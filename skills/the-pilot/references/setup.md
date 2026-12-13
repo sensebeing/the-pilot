@@ -1,18 +1,13 @@
----
-name: the-pilot-setup
-description: Install, customize, distill from 7-day multi-agent chat history, upgrade, inspect or remove The Pilot through interactive four-dimension onboarding while preserving user configuration.
----
-
 # Set up The Pilot
 
-Read [customization and operations](references/customization-guide.md) and
-[distilling scenes and shortcuts](references/distillation-guide.md).
+Read [customization and operations](customization-guide.md) and
+[distilling scenes and shortcuts](distillation-guide.md).
 Check Python >= 3.11 and `pilot --help`. If the CLI is not installed, install it from GitHub
 (`uv tool install git+https://github.com/sensebeing/the-pilot` or
 `python3 -m pip install git+https://github.com/sensebeing/the-pilot`), from a local checkout
 (`python3 -m pip install /path/to/the-pilot`), or run `<the-pilot-checkout>/bin/pilot`.
-To register the skills globally across coding agents, run
-`npx skills add sensebeing/the-pilot --global --agent '*'` or symlink `skills/the-pilot*`.
+To register the skill globally across coding agents, run
+`npx skills add sensebeing/the-pilot --global --agent '*'` or symlink `skills/the-pilot`.
 
 1. Run `pilot probe --json` and
    `pilot distill --days 7 --json`. Inspect installed preferences, available CLIs,

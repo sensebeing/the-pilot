@@ -1,4 +1,4 @@
 interface:
   display_name: "The Pilot"
-  short_description: "Operate Turn Pilot, distill 7-day chat patterns, and manage shortcuts"
-  default_prompt: "Use $the-pilot to inspect Turn Pilot status, distill recent chat patterns, switch modes or workers, and manage shortcuts."
+  short_description: "Install, customize, distill 7-day chat patterns, and operate Turn Pilot"
+  default_prompt: "Use $the-pilot to install or customize Turn Pilot, distill recent chat patterns, inspect status, switch modes or workers, and manage shortcuts."

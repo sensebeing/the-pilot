@@ -72,6 +72,8 @@ LEGACY_MANAGED_FILES = (
     LEGACY_LOCK_NAME,
     "__pycache__",
 )
+MANAGED_SKILLS = ("the-pilot",)
+RETIRED_SKILLS = ("the-pilot-setup",)
 
 
 def _env_value(primary: str, legacy: str, env: Mapping[str, str] | None = None) -> str:
@@ -1419,18 +1421,7 @@ def self_update(args: argparse.Namespace) -> dict[str, Any]:
                 parents = [gemini_dir / "config/skills"]
                 if maintenance_home is not None:
                     parents.extend([maintenance_home / ".agents/skills", maintenance_home / ".claude/skills"])
-                for skill_name in ("the-pilot", "the-pilot-setup"):
-                    source = checkout / "skills" / skill_name
-                    if not source.exists():
-                        continue
-                    for parent in parents:
-                        target = parent / skill_name
-                        if not parent.is_dir() or (target.exists() and not target.is_symlink()):
-                            continue
-                        if target.is_symlink() or not target.exists():
-                            target.unlink(missing_ok=True)
-                            target.symlink_to(source)
-                            report["synced_skills"].append(str(target))
+                report["synced_skills"].extend(_sync_checkout_skills(checkout, parents))
 
             profile_path = _installed_path(gemini_dir, "profile.json")
             if profile_path.is_file():
@@ -1462,6 +1453,44 @@ def self_update(args: argparse.Namespace) -> dict[str, Any]:
         if report["status"] == "failed":
             raise SetupError(str(report["error"]))
     return report
+
+
+def _symlink_points_to(link_path: Path, expected_target: Path) -> bool:
+    """Return whether ``link_path`` is a symlink whose direct target matches ``expected_target``."""
+    if not link_path.is_symlink():
+        return False
+    raw_target = link_path.readlink()
+    dest = raw_target if raw_target.is_absolute() else (link_path.parent.resolve() / raw_target)
+    normalized = Path(os.path.normpath(str(dest)))
+    resolved_dest = normalized.parent.resolve() / normalized.name
+    resolved_expected = expected_target.parent.resolve() / expected_target.name
+    return resolved_dest == resolved_expected
+
+
+def _sync_checkout_skills(checkout: Path, parents: list[Path]) -> list[str]:
+    """Sync active skill symlinks from ``checkout`` and safely unlink retired ones pointing into it."""
+    synced: list[str] = []
+    for skill_name in MANAGED_SKILLS:
+        source = checkout / "skills" / skill_name
+        if not source.exists():
+            continue
+        for parent in parents:
+            target = parent / skill_name
+            if not parent.is_dir() or (target.exists() and not target.is_symlink()):
+                continue
+            if target.is_symlink() or not target.exists():
+                target.unlink(missing_ok=True)
+                target.symlink_to(source)
+                synced.append(str(target))
+    for retired_name in RETIRED_SKILLS:
+        retired_source = checkout / "skills" / retired_name
+        for parent in parents:
+            if not parent.is_dir():
+                continue
+            target = parent / retired_name
+            if _symlink_points_to(target, retired_source):
+                target.unlink(missing_ok=True)
+    return synced
 
 
 def _command_failure_detail(exc: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> str:

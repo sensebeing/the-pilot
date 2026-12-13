@@ -135,8 +135,8 @@ flowchart TD
 ```text
 请为我的开发环境安装并配置 https://github.com/sensebeing/the-pilot。
 安装 CLI（`uv tool install git+https://github.com/sensebeing/the-pilot` 或 `python3 -m pip install git+https://github.com/sensebeing/the-pilot`），
-安装技能（`npx skills add sensebeing/the-pilot --global --agent '*'` 或从本地检出目录创建软链），
-然后按 skills/the-pilot-setup/SKILL.md 运行 `pilot distill --days 7 --json` 分析我最近 7 天的多 Agent 聊天记录，给出场景与快捷口令建议、确认四维偏好并完成 pilot status 验证。
+安装技能（`npx skills add sensebeing/the-pilot --global --agent '*'` 或从本地检出目录软链 `skills/the-pilot`），
+然后按 skills/the-pilot/SKILL.md 与 skills/the-pilot/references/setup.md 运行 `pilot distill --days 7 --json` 分析我最近 7 天的多 Agent 聊天记录，给出场景与快捷口令建议、确认四维偏好并完成 pilot status 验证。
 ```
 
 ### 手动安装与初始化
@@ -149,7 +149,7 @@ uv tool install git+https://github.com/sensebeing/the-pilot
 python3 -m pip install git+https://github.com/sensebeing/the-pilot
 ```
 
-2. **安装全局技能**（`$the-pilot` 与 `$the-pilot-setup`）：
+2. **安装全局技能**（`$the-pilot`）：
 
 ```sh
 npx skills add sensebeing/the-pilot --global --agent '*'

@@ -16,7 +16,6 @@
     "workflow-automation"
   ],
   "skills": [
-    "./skills/the-pilot",
-    "./skills/the-pilot-setup"
+    "./skills/the-pilot"
   ]
 }
