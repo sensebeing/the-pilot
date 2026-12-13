@@ -74,6 +74,10 @@ LEGACY_MANAGED_FILES = (
 )
 MANAGED_SKILLS = ("the-pilot",)
 RETIRED_SKILLS = ("the-pilot-setup",)
+CONSOLIDATED_SKILL_REQUIRED_FILES = (
+    Path("skills/the-pilot/SKILL.md"),
+    Path("skills/the-pilot/references/setup.md"),
+)
 
 
 def _env_value(primary: str, legacy: str, env: Mapping[str, str] | None = None) -> str:
@@ -1455,21 +1459,36 @@ def self_update(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def _checkout_has_consolidated_skill(checkout: Path) -> bool:
+    """Return whether ``checkout`` supplies the consolidated skill and its setup reference."""
+    return all((checkout / rel_path).is_file() for rel_path in CONSOLIDATED_SKILL_REQUIRED_FILES)
+
+
 def _symlink_points_to(link_path: Path, expected_target: Path) -> bool:
-    """Return whether ``link_path`` is a symlink whose direct target matches ``expected_target``."""
+    """Return whether ``link_path`` is a symlink whose direct target matches ``expected_target``.
+
+    Resolves parent directories with filesystem semantics (``strict=True``)
+    without lexically collapsing ``..`` across unresolved symlinks or missing
+    components, failing closed to ``False`` whenever ownership cannot be proven.
+    """
     if not link_path.is_symlink():
         return False
-    raw_target = link_path.readlink()
-    dest = raw_target if raw_target.is_absolute() else (link_path.parent.resolve() / raw_target)
-    normalized = Path(os.path.normpath(str(dest)))
-    resolved_dest = normalized.parent.resolve() / normalized.name
-    resolved_expected = expected_target.parent.resolve() / expected_target.name
+    try:
+        raw_target = link_path.readlink()
+        dest = raw_target if raw_target.is_absolute() else (link_path.parent.resolve(strict=True) / raw_target)
+        if dest.name in ("", ".", ".."):
+            return False
+        resolved_dest = dest.parent.resolve(strict=True) / dest.name
+        resolved_expected = expected_target.parent.resolve(strict=True) / expected_target.name
+    except (OSError, RuntimeError):
+        return False
     return resolved_dest == resolved_expected
 
 
 def _sync_checkout_skills(checkout: Path, parents: list[Path]) -> list[str]:
     """Sync active skill symlinks from ``checkout`` and safely unlink retired ones pointing into it."""
     synced: list[str] = []
+    synced_parents: set[Path] = set()
     for skill_name in MANAGED_SKILLS:
         source = checkout / "skills" / skill_name
         if not source.exists():
@@ -1482,14 +1501,18 @@ def _sync_checkout_skills(checkout: Path, parents: list[Path]) -> list[str]:
                 target.unlink(missing_ok=True)
                 target.symlink_to(source)
                 synced.append(str(target))
-    for retired_name in RETIRED_SKILLS:
-        retired_source = checkout / "skills" / retired_name
-        for parent in parents:
-            if not parent.is_dir():
+                synced_parents.add(parent)
+    if _checkout_has_consolidated_skill(checkout):
+        for retired_name in RETIRED_SKILLS:
+            retired_source = checkout / "skills" / retired_name
+            if retired_source.exists() or retired_source.is_symlink():
                 continue
-            target = parent / retired_name
-            if _symlink_points_to(target, retired_source):
-                target.unlink(missing_ok=True)
+            for parent in parents:
+                if parent not in synced_parents or not parent.is_dir():
+                    continue
+                target = parent / retired_name
+                if _symlink_points_to(target, retired_source):
+                    target.unlink(missing_ok=True)
     return synced
 
 
