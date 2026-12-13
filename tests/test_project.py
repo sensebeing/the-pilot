@@ -676,13 +676,14 @@ class ProjectTest(unittest.TestCase):
                     normalize_project(bad)
 
     def test_plugin_and_agent_manifests_match_package_metadata(self):
+        """Plugin manifests and skill layout expose the single merged the-pilot skill and its setup references."""
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["name"], "the-pilot")
         self.assertEqual(pyproject["project"]["version"], __version__)
         claude_plugin = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
         marketplace = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
         cursor_plugin = json.loads((ROOT / ".cursor-plugin/plugin.json").read_text(encoding="utf-8"))
-        expected_skills = ["./skills/the-pilot", "./skills/the-pilot-setup"]
+        expected_skills = ["./skills/the-pilot"]
         for manifest in (claude_plugin, cursor_plugin, marketplace["plugins"][0]):
             self.assertEqual(manifest["name"], "the-pilot")
             self.assertEqual(manifest["version"], __version__)
@@ -691,13 +692,15 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual(manifest["keywords"], pyproject["project"]["keywords"])
         self.assertEqual(claude_plugin["skills"], expected_skills)
         self.assertEqual(cursor_plugin["skills"], expected_skills)
-        for rel_skill in ("skills/the-pilot", "skills/the-pilot-setup"):
-            skill_dir = ROOT / rel_skill
-            self.assertTrue((skill_dir / "SKILL.md").is_file())
-            openai_yaml = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
-            self.assertIn("display_name:", openai_yaml)
-            self.assertIn("short_description:", openai_yaml)
-            self.assertIn("default_prompt:", openai_yaml)
+        self.assertFalse((ROOT / "skills/the-pilot-setup").exists())
+        skill_dir = ROOT / "skills/the-pilot"
+        self.assertTrue((skill_dir / "SKILL.md").is_file())
+        for ref_name in ("setup.md", "customization-guide.md", "distillation-guide.md"):
+            self.assertTrue((skill_dir / "references" / ref_name).is_file())
+        openai_yaml = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("display_name:", openai_yaml)
+        self.assertIn("short_description:", openai_yaml)
+        self.assertIn("default_prompt:", openai_yaml)
 
     def test_distill_multi_agent_chat_history_and_recommendations(self):
         home = self.root / "home"

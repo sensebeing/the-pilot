@@ -138,8 +138,8 @@ Paste this into Antigravity, Claude Code, Codex, Cursor, or Orca:
 ```text
 Install and set up https://github.com/sensebeing/the-pilot for my environment.
 Install the CLI (`uv tool install git+https://github.com/sensebeing/the-pilot` or `python3 -m pip install git+https://github.com/sensebeing/the-pilot`),
-install the skills (`npx skills add sensebeing/the-pilot --global --agent '*'` or symlink from a checkout),
-then follow skills/the-pilot-setup/SKILL.md to run `pilot distill --days 7 --json`, recommend scenes and shortcuts from my recent chat history, configure the 4 dimensions, and verify pilot status.
+install the skill (`npx skills add sensebeing/the-pilot --global --agent '*'` or symlink `skills/the-pilot` from a checkout),
+then follow skills/the-pilot/SKILL.md and skills/the-pilot/references/setup.md to run `pilot distill --days 7 --json`, recommend scenes and shortcuts from my recent chat history, configure the 4 dimensions, and verify pilot status.
 ```
 
 ### Manual install & initialization
@@ -152,7 +152,7 @@ uv tool install git+https://github.com/sensebeing/the-pilot
 python3 -m pip install git+https://github.com/sensebeing/the-pilot
 ```
 
-2. **Install the skills** (`$the-pilot` and `$the-pilot-setup`):
+2. **Install the skill** (`$the-pilot`):
 
 ```sh
 npx skills add sensebeing/the-pilot --global --agent '*'

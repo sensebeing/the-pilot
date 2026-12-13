@@ -1,12 +1,14 @@
 ---
 name: the-pilot
-description: Operate scene-based Turn Pilot in Orca, inspect modes, switch worker priority, edit shortcuts, sync scenes and recover ambiguous delivery.
+description: Install, customize, distill from 7-day chat history, upgrade, remove, and operate scene-based Turn Pilot in Orca (inspect modes, switch worker priority, edit shortcuts, sync scenes, and recover ambiguous delivery).
 ---
 
-# Operate The Pilot
+# The Pilot
 
-Run `pilot status --json` first. If absent, use the sibling `the-pilot-setup`
-skill. Inspect `pilot --help` and subcommand help for current argument syntax.
+Run `pilot status --json` first. For installation, interactive four-dimension
+onboarding and customization, 7-day chat distillation setup, upgrades, or
+removal, read [setup and onboarding](references/setup.md). Inspect `pilot --help`
+and subcommand help for current argument syntax.
 
 - `,mode status|gate|confirm|off` or `pilot mode <mode>` controls automatic turns.
 - `,worker [agy|codex|claude|cc|status]` (alias `,agent`) or `pilot worker <target>`

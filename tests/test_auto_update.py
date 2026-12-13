@@ -662,17 +662,16 @@ class AutoUpdateTest(unittest.TestCase):
     def test_self_update_pulls_new_commit_syncs_skills_and_preserves_profile(self):
         """A clean main checkout pulls upstream commits, syncs skill symlinks, and preserves profile.json."""
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             upstream = root_path / "upstream.git"
             subprocess.run(["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True)
             producer = root_path / "producer"
             subprocess.run(["git", "init", "-b", "main", str(producer)], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(producer), "config", "user.email", "test@example.com"], check=True)
             subprocess.run(["git", "-C", str(producer), "config", "user.name", "Test"], check=True)
-            for name in ("the-pilot", "the-pilot-setup"):
-                skill_dir = producer / "skills" / name
-                skill_dir.mkdir(parents=True)
-                (skill_dir / "SKILL.md").write_text(f"# {name}\n")
+            skill_dir = producer / "skills" / "the-pilot"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# the-pilot\n")
             subprocess.run(["git", "-C", str(producer), "add", "."], check=True)
             subprocess.run(["git", "-C", str(producer), "commit", "-m", "v1"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(producer), "remote", "add", "origin", str(upstream)], check=True)
@@ -710,12 +709,200 @@ class AutoUpdateTest(unittest.TestCase):
             self.assertEqual(report["source_status"], "updated")
             self.assertEqual(report["head_sha"], expected_sha)
             self.assertTrue((home / ".agents/skills/the-pilot").is_symlink())
+            self.assertFalse((home / ".agents/skills/the-pilot-setup").exists())
+            self.assertFalse((home / ".agents/skills/the-pilot-setup").is_symlink())
+            self.assertEqual(report["synced_skills"], [str(home / ".agents/skills/the-pilot")])
             self.assertFalse(unmanaged.is_symlink())
             self.assertEqual((unmanaged / "custom.txt").read_text(), "keep")
             self.assertEqual(
                 json.loads((gemini / "config/the-pilot/profile.json").read_text())["pilot"]["max_consecutive_auto_turns"],
                 11,
             )
+
+    def test_self_update_syncs_only_the_pilot_and_safely_retires_checkout_setup_symlinks(self):
+        """self-update syncs only the-pilot and unlinks retired the-pilot-setup symlinks only when they point to this checkout."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            home = root_path / "home"
+            gemini = root_path / "gemini"
+            checkout = self.make_checkout(home)
+
+            gemini_skills = gemini / "config/skills"
+            agents_skills = home / ".agents/skills"
+            claude_skills = home / ".claude/skills"
+            for parent in (gemini_skills, agents_skills, claude_skills):
+                parent.mkdir(parents=True)
+
+            # 1. Dangling absolute symlink pointing to <checkout>/skills/the-pilot-setup -> must be unlinked.
+            retired_abs = gemini_skills / "the-pilot-setup"
+            retired_abs.symlink_to(checkout / "skills/the-pilot-setup")
+
+            # 2. External symlink pointing outside this checkout -> must never be removed.
+            external_dir = root_path / "external-skill"
+            external_dir.mkdir()
+            external_link = agents_skills / "the-pilot-setup"
+            external_link.symlink_to(external_dir)
+
+            # 3. Ordinary directory named the-pilot-setup -> must never be removed.
+            regular_dir = claude_skills / "the-pilot-setup"
+            regular_dir.mkdir()
+            (regular_dir / "keep.txt").write_text("user-owned")
+
+            apply_args = installer.build_parser().parse_args([
+                "apply", "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            installer.apply(apply_args)
+
+            update_args = installer.build_parser().parse_args([
+                "self-update", "--local-only", "--checkout-dir", str(checkout),
+                "--home-dir", str(home), "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            report = installer.self_update(update_args)
+
+            expected_synced = [
+                str(gemini_skills / "the-pilot"),
+                str(agents_skills / "the-pilot"),
+                str(claude_skills / "the-pilot"),
+            ]
+            self.assertEqual(report["synced_skills"], expected_synced)
+            for parent in (gemini_skills, agents_skills, claude_skills):
+                self.assertTrue((parent / "the-pilot").is_symlink())
+                self.assertEqual((parent / "the-pilot").resolve(), (checkout / "skills/the-pilot").resolve())
+
+            self.assertFalse(retired_abs.is_symlink())
+            self.assertFalse(retired_abs.exists())
+            self.assertTrue(external_link.is_symlink())
+            self.assertEqual(external_link.resolve(), external_dir.resolve())
+            self.assertTrue(regular_dir.is_dir())
+            self.assertFalse(regular_dir.is_symlink())
+            self.assertEqual((regular_dir / "keep.txt").read_text(), "user-owned")
+
+            # 4. Relative symlink pointing to <checkout>/skills/the-pilot-setup -> must also be unlinked;
+            #    dangling external symlink -> must stay untouched.
+            retired_rel = gemini_skills / "the-pilot-setup"
+            rel_target = os.path.relpath(checkout / "skills/the-pilot-setup", start=gemini_skills)
+            retired_rel.symlink_to(rel_target)
+            external_link.unlink()
+            external_dangling = agents_skills / "the-pilot-setup"
+            external_dangling.symlink_to(root_path / "other-checkout/skills/the-pilot-setup")
+
+            installer.self_update(update_args)
+            self.assertFalse(retired_rel.is_symlink())
+            self.assertFalse(retired_rel.exists())
+            self.assertTrue(external_dangling.is_symlink())
+            self.assertEqual(
+                external_dangling.readlink(),
+                root_path / "other-checkout/skills/the-pilot-setup",
+            )
+
+    def test_self_update_preserves_legacy_setup_symlink_when_replacement_unavailable_or_old_layout(self):
+        """self-update never deletes the-pilot-setup when the checkout lacks the consolidated setup reference or still ships the old layout."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            home = root_path / "home"
+            gemini = root_path / "gemini"
+            checkout = self.make_checkout(home)
+
+            # Simulate an unmerged dirty/pre-consolidation checkout that still ships skills/the-pilot-setup
+            # and does not yet have skills/the-pilot/references/setup.md.
+            (checkout / "skills/the-pilot/references/setup.md").unlink()
+            legacy_source = checkout / "skills/the-pilot-setup"
+            legacy_source.mkdir(parents=True)
+            (legacy_source / "SKILL.md").write_text("# legacy setup\n")
+
+            gemini_skills = gemini / "config/skills"
+            agents_skills = home / ".agents/skills"
+            for parent in (gemini_skills, agents_skills):
+                parent.mkdir(parents=True)
+
+            legacy_link = gemini_skills / "the-pilot-setup"
+            legacy_link.symlink_to(legacy_source)
+
+            apply_args = installer.build_parser().parse_args([
+                "apply", "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            installer.apply(apply_args)
+
+            update_args = installer.build_parser().parse_args([
+                "self-update", "--local-only", "--checkout-dir", str(checkout),
+                "--home-dir", str(home), "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            installer.self_update(update_args)
+            self.assertTrue(legacy_link.is_symlink())
+            self.assertEqual(legacy_link.resolve(), legacy_source.resolve())
+
+            # Even if skills/the-pilot-setup disappears, retirement must stay blocked while setup.md is absent.
+            shutil.rmtree(legacy_source)
+            installer.self_update(update_args)
+            self.assertTrue(legacy_link.is_symlink())
+            self.assertEqual(legacy_link.readlink(), legacy_source)
+
+            # Even once setup.md exists, a parent whose the-pilot directory is unmanaged (not synced) keeps its link.
+            (checkout / "skills/the-pilot/references/setup.md").write_text("# setup\n")
+            unmanaged_pilot = agents_skills / "the-pilot"
+            if unmanaged_pilot.is_symlink():
+                unmanaged_pilot.unlink()
+            unmanaged_pilot.mkdir()
+            unmanaged_parent_setup = agents_skills / "the-pilot-setup"
+            unmanaged_parent_setup.symlink_to(legacy_source)
+            installer.self_update(update_args)
+            self.assertFalse(legacy_link.is_symlink())
+            self.assertTrue(unmanaged_parent_setup.is_symlink())
+
+    def test_self_update_preserves_symlink_crossing_redirect_and_dotdot_or_unresolvable_parent(self):
+        """Symlink ownership checks resolve filesystem symlinks before '..' and fail closed on unresolvable paths."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            home = root_path / "home"
+            gemini = root_path / "gemini"
+            checkout = self.make_checkout(home)
+
+            external = root_path / "external"
+            (external / "nested").mkdir(parents=True)
+            (external / "skills").mkdir(parents=True)
+            (checkout / "redirect").symlink_to(external / "nested")
+
+            gemini_skills = gemini / "config/skills"
+            agents_skills = home / ".agents/skills"
+            claude_skills = home / ".claude/skills"
+            for parent in (gemini_skills, agents_skills, claude_skills):
+                parent.mkdir(parents=True)
+
+            # 1. Symlink targeting <checkout>/redirect/../skills/the-pilot-setup actually resolves to
+            #    <external>/skills/the-pilot-setup and must NEVER be deleted.
+            redirect_target = Path(f"{checkout}/redirect/../skills/the-pilot-setup")
+            redirect_link = gemini_skills / "the-pilot-setup"
+            redirect_link.symlink_to(redirect_target)
+
+            # 2. Nonexistent intermediate component followed by '..' cannot be proven checkout-owned.
+            missing_mid_target = Path(f"{checkout}/missing/../skills/the-pilot-setup")
+            missing_mid_link = agents_skills / "the-pilot-setup"
+            missing_mid_link.symlink_to(missing_mid_target)
+
+            # 3. Symlink loop in parent cannot be resolved and must fail closed (preserved).
+            (checkout / "loop_a").symlink_to(checkout / "loop_b")
+            (checkout / "loop_b").symlink_to(checkout / "loop_a")
+            loop_target = Path(f"{checkout}/loop_a/skills/the-pilot-setup")
+            loop_link = claude_skills / "the-pilot-setup"
+            loop_link.symlink_to(loop_target)
+
+            apply_args = installer.build_parser().parse_args([
+                "apply", "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            installer.apply(apply_args)
+
+            update_args = installer.build_parser().parse_args([
+                "self-update", "--local-only", "--checkout-dir", str(checkout),
+                "--home-dir", str(home), "--gemini-dir", str(gemini), "--no-project", "--json",
+            ])
+            installer.self_update(update_args)
+
+            self.assertTrue(redirect_link.is_symlink())
+            self.assertEqual(redirect_link.readlink(), redirect_target)
+            self.assertTrue(missing_mid_link.is_symlink())
+            self.assertEqual(missing_mid_link.readlink(), missing_mid_target)
+            self.assertTrue(loop_link.is_symlink())
+            self.assertEqual(loop_link.readlink(), loop_target)
 
     def test_self_update_reinstalls_uv_tool_when_head_already_pulled(self):
         """A pulled-ahead checkout refreshes the uv bundle even when pull changes no commit."""
