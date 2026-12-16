@@ -45,7 +45,11 @@ When a Class B design or boundary choice needs user approval, proactively call
 the host's interactive question tool (`ask_question` on Antigravity;
 `request_user_input` / `request_user_input_async` on Codex CLI) with clear
 context, option trade-offs, and recommendation rationale instead of listing
-options in plain text behind `gate=pause`.
+options in plain text behind `gate=pause`. On Codex CLI, after calling
+`request_user_input_async` with no parallel authorized work, keep the turn and
+interactive picker open with a bounded `clock.sleep` (which wakes immediately on
+reply) rather than ending immediately with `scene=NONE`; Codex `Stop` also
+enforces a bounded once-per-turn hold if `clock.sleep` was skipped.
 Do not invent authorization from a scene or change existing write safety gates.
 
 Runtime commands select the installation with `THE_PILOT_GEMINI_DIR`.
