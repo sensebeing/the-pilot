@@ -210,7 +210,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
    - 禁止平级 `--worktree new-top-level`/`--no-parent`。仅用户明确要求独立长期 Tier-1 可用 `--no-parent`，需回执绑定 Dealer thread 或 `orca orchestration send`。
    - 单段契约用 `--spec "<任务契约>"` 一轮发出；多段才用 `--spec-file <路径>`（与最终只读核查同轮写入，不单独起草）；纯文档/只读子任务可用 `--setup skip`。
 4. **交互与验收**：
-   - `worker-start`、`reply` 或 `send` 后即以 `scene=NONE` 结束回合，等待 Orca 原生唤醒（严禁后台挂 `--wait` 查信、`manage_task` 轮询或 `sleep`）；唤醒后执行 `orca orchestration check --environment local --json`（消费即自动标记已处理），用 `reply --id <msg_id>` 或 `send` 裁决指导：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`，与最终只读核查同轮写入，不单独起草。
+   - `worker-start`、`reply` 或 `send` 后即以 `scene=NONE` 结束回合，等待 Orca 原生唤醒（严禁后台挂 `--wait` 查信、`manage_task` 轮询或 `shell sleep`）；唤醒后执行 `orca orchestration check --environment local --json`（消费即自动标记已处理），用 `reply --id <msg_id>` 或 `send` 裁决指导：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`，与最终只读核查同轮写入，不单独起草。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
    - `worker_done` 后主会话亲审：对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌。按 `architecture-re-review` 重读起点、盘点现状、零基对账，并核对仓库工程门禁与架构规则（唯一真源、无循环依赖/内联导入/行内抑制、职责、测试）。代码落地后的独立架构审查优先级：**`{review_priority}`**（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
    - 未达标整改或审查通过通知合入并推送 `main`，均使用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json` 派回（续跑用 `--terminal <handle>` 省略 `--worktree`）。结算后 `worker-release`，确认 `worker-list --terminal-state reclaimable` 无遗留后清理子工作区及已合入分支。"""
@@ -341,10 +341,40 @@ def strip_orchestration_md(existing: str) -> str:
     return remainder.rstrip("\n") + "\n" if remainder else ""
 
 
+_CODEX_ASYNC_WAIT_SOURCE = "，异步`提问未答`输出 `scene=NONE`；"
+_CODEX_ASYNC_WAIT_TARGET = (
+    "，异步`提问未答`须先按下方 Codex 选单保活规则等待，超时未答再输出 `scene=NONE`；"
+)
+_CODEX_SCENES_SOURCE_LINE = "场景真源 `scenes/*.md`；改动后 `pilot sync`。"
+_CODEX_ASYNC_PICKER_RULE = (
+    "- **Codex 异步选单保活**：调用 `request_user_input_async` 发起必答澄清后，"
+    "不得立刻输出 `scene=NONE` 结束回合（回合结束会令 Codex TUI 立即关闭交互选单）；"
+    "若无独立可并行的已授权工作，须直接调用 `clock.sleep`（如 `duration_ms: 300000`，"
+    "用户点选即刻唤醒）保持回合与选单开启，仅在有界等待超时仍未收到回复（或当前环境无 `clock.sleep`）时"
+    '再输出 `<!-- pilot: {"scene": "NONE"} -->` 结束回合（禁止循环 `clock.sleep`）。'
+)
+
+
+def _adapt_codex_profile_block(block: str) -> str:
+    """Adapt the managed profile block for Codex without mutating AGY guidance."""
+    adapted = adapt_guidance_for_host(block, "codex")
+    adapted = adapted.replace(_CODEX_ASYNC_WAIT_SOURCE, _CODEX_ASYNC_WAIT_TARGET)
+    if (
+        _CODEX_ASYNC_PICKER_RULE not in adapted
+        and _CODEX_SCENES_SOURCE_LINE in adapted
+    ):
+        adapted = adapted.replace(
+            _CODEX_SCENES_SOURCE_LINE,
+            f"{_CODEX_ASYNC_PICKER_RULE}\n\n{_CODEX_SCENES_SOURCE_LINE}",
+            1,
+        )
+    return adapted
+
+
 def merge_codex_agents_md(existing: str, block: str) -> str:
     """Install the Codex-adapted profile block into AGENTS.md, migrating orchestration."""
     text = existing or ""
-    adapted = adapt_guidance_for_host(block, "codex")
+    adapted = _adapt_codex_profile_block(block)
     profile_bounds = _block_bounds(text)
     orch_bounds = _orchestration_block_bounds(text)
     if profile_bounds is not None and orch_bounds is not None:

@@ -343,6 +343,7 @@ SYNC_ASK_QUESTION_TOOLS = frozenset(
     {"ask_question", "AskUserQuestion", "request_user_input"}
 )
 ASYNC_ASK_QUESTION_TOOLS = frozenset({"request_user_input_async"})
+ASYNC_QUESTION_WAIT_TOOLS = frozenset({"sleep", "clock.sleep"})
 ASK_QUESTION_TOOLS = SYNC_ASK_QUESTION_TOOLS | ASYNC_ASK_QUESTION_TOOLS
 INTERACTIVE_PICKER_TOOLS = SYNC_ASK_QUESTION_TOOLS | frozenset(
     {"ask_permission", "ask_custom_permission"}
@@ -2417,6 +2418,32 @@ def _inspect_turn_questions(
     return first_reason, picker_open
 
 
+def _async_question_waited_in_turn(turn_steps: list[dict[str, Any]]) -> bool:
+    """Return True when a wait tool ran after the turn's last async question."""
+    last_async_pos: tuple[int, int] | None = None
+    last_wait_pos: tuple[int, int] | None = None
+    for step_index, step in enumerate(turn_steps):
+        if step.get("type") != "PLANNER_RESPONSE":
+            continue
+        calls = step.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call_offset, call in enumerate(calls):
+            if not isinstance(call, dict):
+                continue
+            name = call.get("name")
+            pos = (step_index, call_offset)
+            if name in ASYNC_ASK_QUESTION_TOOLS:
+                last_async_pos = pos
+            elif name in ASYNC_QUESTION_WAIT_TOOLS:
+                last_wait_pos = pos
+    return (
+        last_async_pos is not None
+        and last_wait_pos is not None
+        and last_wait_pos > last_async_pos
+    )
+
+
 def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | None:
     """Return why the turn still waits on the user, or None when it does not.
 
@@ -3987,6 +4014,41 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
         else:
             state["current_user_turn_id"] = user_turn
         if unsettled_reason:
+            if (
+                host == "codex"
+                and unsettled_reason == "async_question"
+                and current_mode(profile) != "off"
+                and not continuation_active
+                and state.get("waited_async_question_turn_id") != user_turn
+                and not _async_question_waited_in_turn(turn_steps)
+            ):
+                clear_suggestion(state)
+                state["waited_async_question_turn_id"] = user_turn
+                if not save_state(conversation_id, state):
+                    log_event(
+                        "stop_hold_async_state_failed",
+                        cid=conversation_id,
+                        turn_id=turn_id,
+                    )
+                    return allow_response, osc(OSC_7501_DONE)
+                log_event(
+                    "stop_hold_async_question",
+                    cid=conversation_id,
+                    turn_id=turn_id,
+                )
+                return (
+                    {
+                        "decision": "block",
+                        "reason": (
+                            "本回合已调用 request_user_input_async 但尚未等待用户通过底部选单作答；"
+                            "立即结束回合会导致 Codex TUI 关闭交互选单。请不要重复提问或重复已输出的正文，"
+                            "若当前环境提供 `clock.sleep`，立即直接调用 `clock.sleep`（如 `duration_ms: 300000`，"
+                            "用户点选会立刻唤醒）保持回合与选单开启；若无该工具或等待超时仍未收到回复，"
+                            '再输出 <!-- pilot: {"scene": "NONE"} --> 结束回合。'
+                        ),
+                    },
+                    "",
+                )
             clear_suggestion(state)
             save_state(conversation_id, state)
             log_event(

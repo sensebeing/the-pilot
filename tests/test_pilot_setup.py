@@ -9380,6 +9380,69 @@ class CodexCompilerAndInstallerTest(unittest.TestCase):
         post_uninstall_status = json.loads(run_setup_default(self.root, "status").stdout)
         self.assertNotIn(".codex/hooks.json 仍包含 Turn Pilot Hook", post_uninstall_status["drift"])
 
+    def test_codex_async_picker_keepalive_guidance_is_codex_only_and_survives_sync(self) -> None:
+        # Failure means Codex AGENTS.md lacks the clock.sleep keepalive rule or
+        # shell-sleep distinction, leaks Codex-only clock.sleep wording into
+        # AGY GEMINI.md or shortcut adaptation, or drifts across `pilot sync`.
+        profile = resolve_profile(load_default_profile(), preset="recommended")
+        bundle = compile_bundle(profile)
+
+        # AGY GEMINI.md gets the clearer `shell sleep` phrasing without any Codex-only rule.
+        self.assertIn("`shell sleep`", bundle.gemini_block)
+        self.assertIn("，异步`提问未答`输出 `scene=NONE`；", bundle.gemini_block)
+        self.assertNotIn("clock.sleep", bundle.gemini_block)
+        self.assertNotIn("Codex 异步选单保活", bundle.gemini_block)
+
+        # Generic host question-tool adaptation (used by shortcuts and scene sync) stays clean.
+        adapted_shortcut = runtime.adapt_guidance_for_host(
+            "同步调 `ask_question`，异步`提问未答`输出 `scene=NONE`；", "codex"
+        )
+        self.assertIn("`request_user_input` / `request_user_input_async`", adapted_shortcut)
+        self.assertNotIn("clock.sleep", adapted_shortcut)
+        self.assertNotIn("Codex 异步选单保活", adapted_shortcut)
+
+        # Codex AGENTS.md gets the single keepalive rule above SCENES_BEGIN and drops the contradiction.
+        merged = profile_compiler.merge_codex_agents_md("# Codex Header\n", bundle.gemini_block)
+        self.assertIn("`shell sleep`", merged)
+        self.assertIn("Codex 异步选单保活", merged)
+        self.assertIn("`clock.sleep`", merged)
+        self.assertIn(
+            "，异步`提问未答`须先按下方 Codex 选单保活规则等待，超时未答再输出 `scene=NONE`；",
+            merged,
+        )
+        self.assertNotIn("，异步`提问未答`输出 `scene=NONE`；", merged)
+        self.assertLess(
+            merged.index("Codex 异步选单保活"),
+            merged.index(profile_compiler.SCENES_BEGIN),
+        )
+        self.assertEqual(profile_compiler.merge_codex_agents_md(merged, bundle.gemini_block), merged)
+
+        # Full default install + `pilot sync` preserves the Codex rule above SCENES_BEGIN with zero drift.
+        self.codex.mkdir(parents=True, exist_ok=True)
+        codex_agents = self.codex / "AGENTS.md"
+        codex_agents.write_text("# Codex User Header\n", encoding="utf-8")
+        self.assertEqual(run_setup_default(self.root, "apply", "--preset", "recommended").returncode, 0)
+        self.assertEqual(json.loads(run_setup_default(self.root, "status").stdout)["drift"], [])
+        self.assertNotIn("clock.sleep", (self.gemini / GEMINI_REL).read_text(encoding="utf-8"))
+
+        scene_file = self.gemini / SCENES_REL / "01-plan-and-orchestrate.md"
+        original_scene = scene_file.read_text(encoding="utf-8")
+        scene_file.write_text(original_scene + "\n- Keepalive sync check.\n", encoding="utf-8")
+        sync_res = run_default_engine(self.root, self.gemini, self.state, "sync")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        synced_agents = codex_agents.read_text(encoding="utf-8")
+        self.assertIn("Keepalive sync check.", synced_agents)
+        self.assertIn("Codex 异步选单保活", synced_agents)
+        self.assertLess(
+            synced_agents.index("Codex 异步选单保活"),
+            synced_agents.index(profile_compiler.SCENES_BEGIN),
+        )
+        self.assertNotIn("clock.sleep", (self.gemini / GEMINI_REL).read_text(encoding="utf-8"))
+
+        scene_file.write_text(original_scene, encoding="utf-8")
+        self.assertEqual(run_default_engine(self.root, self.gemini, self.state, "sync").returncode, 0)
+        self.assertEqual(json.loads(run_setup_default(self.root, "status").stdout)["drift"], [])
+
 
 class CodexHostRuntimeTest(unittest.TestCase):
     """End-to-end runtime contracts for Codex CLI (`--host codex`) hooks and sync."""
@@ -9725,49 +9788,75 @@ class CodexHostRuntimeTest(unittest.TestCase):
         # Failure means Codex Stop submits behind unsettled sync/async questions,
         # fails to block once on a dangling colon, ignores stop_hook_active or
         # turn_aborted, or interferes with a dispatched Codex worker.
-        # 1. Async question blocks suggestions.
-        async_rollout = self.write_rollout(
-            "async-q.jsonl",
-            [
-                {"type": "session_meta", "payload": {"id": "q-async"}},
-                {
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "item_completed",
-                        "turn_id": "t1",
-                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "讨论"}]},
-                    },
+        # 1. Async question holds once without clock.sleep, then allows on second stop / after clock.sleep.
+        async_records = [
+            {"type": "session_meta", "payload": {"id": "q-async"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": "讨论"}]},
                 },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "request_user_input_async",
+                    "arguments": json.dumps({"questions": [{"question": "A?"}]}),
+                    "call_id": "c_async",
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c_async", "output": '{"queued": true}'},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
+                        }
+                    ],
+                },
+            },
+        ]
+        async_rollout = self.write_rollout("async-q.jsonl", async_records)
+        sends_before = len(send_calls(self.root))
+        first_async = json.loads(self.stop_hook("q-async", async_rollout).stdout)
+        self.assertEqual(first_async["decision"], "block")
+        self.assertIn("clock.sleep", first_async["reason"])
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+        self.assertEqual(json.loads(self.stop_hook("q-async", async_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        async_waited_rollout = self.write_rollout(
+            "async-q-waited.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "q-async-waited"}},
+                *async_records[1:-1],
                 {
                     "type": "response_item",
                     "payload": {
                         "type": "function_call",
-                        "name": "request_user_input_async",
-                        "arguments": json.dumps({"questions": [{"question": "A?"}]}),
-                        "call_id": "c_async",
+                        "name": "clock.sleep",
+                        "arguments": json.dumps({"duration_ms": 300000}),
+                        "call_id": "c_sleep",
                     },
                 },
                 {
                     "type": "response_item",
-                    "payload": {"type": "function_call_output", "call_id": "c_async", "output": '{"queued": true}'},
+                    "payload": {"type": "function_call_output", "call_id": "c_sleep", "output": '{"elapsed_ms": 300000}'},
                 },
-                {
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [
-                            {
-                                "type": "output_text",
-                                "text": '<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "不应发送"} -->',
-                            }
-                        ],
-                    },
-                },
+                async_records[-1],
             ],
         )
-        sends_before = len(send_calls(self.root))
-        self.assertEqual(json.loads(self.stop_hook("q-async", async_rollout).stdout), {})
+        self.assertEqual(json.loads(self.stop_hook("q-async-waited", async_waited_rollout).stdout), {})
         self.assertEqual(len(send_calls(self.root)), sends_before)
 
         # 2. Unsettled sync request_user_input blocks; settled (even out-of-order call_id) passes.
@@ -10010,6 +10099,244 @@ class CodexHostRuntimeTest(unittest.TestCase):
             "",
         )
         self.assertEqual(json.loads(self.stop_hook("q-worker", worker_rollout).stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+    def test_codex_stop_async_question_hold_guard_boundaries_and_settlement(self) -> None:
+        # Failure means Codex Stop either lets an unwaited request_user_input_async
+        # close the picker immediately, loops past once-per-turn / stop_hook_active /
+        # save_state failure, mischecks sleep position relative to the last async
+        # question, fails to settle after <send_user_message_question_reply>, or
+        # blocks when mode == off or running as a dispatched worker.
+        def async_call(call_id: str, question: str) -> list[dict]:
+            return [
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "request_user_input_async",
+                        "arguments": json.dumps({"questions": [{"question": question}]}),
+                        "call_id": call_id,
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": call_id, "output": '{"queued": true}'},
+                },
+            ]
+
+        def sleep_call(call_id: str, tool_name: str = "clock.sleep") -> list[dict]:
+            return [
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": tool_name,
+                        "arguments": json.dumps({"duration_ms": 300000}),
+                        "call_id": call_id,
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": call_id, "output": '{"elapsed_ms": 300000}'},
+                },
+            ]
+
+        def assistant_msg(text: str) -> dict:
+            return {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }
+
+        def user_msg(text: str, turn_id: str = "t1") -> dict:
+            return {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": turn_id,
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]},
+                },
+            }
+
+        # 0. Unit check on `_async_question_waited_in_turn`: same-step subsequent wait
+        # counts, earlier wait before a second async question does not.
+        self.assertTrue(
+            runtime._async_question_waited_in_turn(
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "request_user_input_async"},
+                            {"name": "clock.sleep"},
+                        ],
+                    }
+                ]
+            )
+        )
+        self.assertFalse(
+            runtime._async_question_waited_in_turn(
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "sleep"},
+                            {"name": "request_user_input_async"},
+                        ],
+                    }
+                ]
+            )
+        )
+        self.assertFalse(
+            runtime._async_question_waited_in_turn(
+                [
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "request_user_input_async"}]},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "clock.sleep"}]},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "request_user_input_async"}]},
+                ]
+            )
+        )
+
+        # 1. Unwaited async question blocks once, records state + log, zero sends, zero OSC.
+        sends_before = len(send_calls(self.root))
+        unwaited_rollout = self.write_rollout(
+            "hold-unwaited.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "hold-once"}},
+                user_msg("请确认设计方向"),
+                *async_call("c1", "选 A 还是 B?"),
+                assistant_msg('<!-- pilot: {"scene": "NONE"} -->'),
+            ],
+        )
+        # Verify shortcut expansion does not leak `clock.sleep`.
+        shortcut_ctx = self.additional_context(self.prompt_hook("hold-shortcut", "r auth", unwaited_rollout))
+        self.assertNotIn("clock.sleep", shortcut_ctx)
+
+        first = json.loads(self.stop_hook("hold-once", unwaited_rollout, turn_id="t1").stdout)
+        self.assertEqual(first["decision"], "block")
+        self.assertIn("request_user_input_async", first["reason"])
+        self.assertIn("clock.sleep", first["reason"])
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+        state_after_first = read_state(self.state, "hold-once")
+        self.assertTrue(state_after_first.get("waited_async_question_turn_id"))
+        self.assertEqual(
+            state_after_first["waited_async_question_turn_id"],
+            state_after_first["current_user_turn_id"],
+        )
+        self.assertIn(
+            '"event": "stop_hold_async_question", "cid": "hold-once"',
+            (self.state / "pilot.log").read_text(encoding="utf-8"),
+        )
+        self.assertFalse(self.osc_target.exists())
+
+        # Second Stop on the same user_turn allows `{}` (strictly at-most-once).
+        self.assertEqual(json.loads(self.stop_hook("hold-once", unwaited_rollout, turn_id="t1").stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        # 2. stop_hook_active=True on a fresh session allows `{}` without blocking.
+        self.assertEqual(
+            json.loads(
+                self.stop_hook("hold-active-flag", unwaited_rollout, turn_id="t1", stop_hook_active=True).stdout
+            ),
+            {},
+        )
+        self.assertNotIn("waited_async_question_turn_id", read_state(self.state, "hold-active-flag"))
+
+        # 3. `sleep` or `clock.sleep` after async question allows `{}` directly.
+        for tool_name in ("sleep", "clock.sleep"):
+            cid = f"hold-waited-{tool_name}"
+            waited_rollout = self.write_rollout(
+                f"{cid}.jsonl",
+                [
+                    {"type": "session_meta", "payload": {"id": cid}},
+                    user_msg("请确认"),
+                    *async_call("c1", "问题 1?"),
+                    *sleep_call("c2", tool_name),
+                    assistant_msg('<!-- pilot: {"scene": "NONE"} -->'),
+                ],
+            )
+            self.assertEqual(json.loads(self.stop_hook(cid, waited_rollout, turn_id="t1").stdout), {})
+            self.assertNotIn("waited_async_question_turn_id", read_state(self.state, cid))
+
+        # 4. A SECOND request_user_input_async AFTER an earlier sleep still triggers the hold once.
+        second_q_rollout = self.write_rollout(
+            "hold-second-q.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "hold-second-q"}},
+                user_msg("两步澄清"),
+                *async_call("c1", "问题 1?"),
+                *sleep_call("c2", "clock.sleep"),
+                *async_call("c3", "追问 2?"),
+                assistant_msg('<!-- pilot: {"scene": "NONE"} -->'),
+            ],
+        )
+        second_q_res = json.loads(self.stop_hook("hold-second-q", second_q_rollout, turn_id="t1").stdout)
+        self.assertEqual(second_q_res["decision"], "block")
+        self.assertEqual(json.loads(self.stop_hook("hold-second-q", second_q_rollout, turn_id="t1").stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        # 5. Mid-turn <send_user_message_question_reply> settles the async question and resumes Turn Pilot.
+        settled_rollout = self.write_rollout(
+            "hold-settled.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "hold-settled"}},
+                user_msg("先澄清再推进", turn_id="t1"),
+                *async_call("c1", "选方案 A?"),
+                *sleep_call("c2", "clock.sleep"),
+                user_msg(
+                    '<send_user_message_question_reply>{"answers":{"q1":"A"}}</send_user_message_question_reply>',
+                    turn_id="t1",
+                ),
+                assistant_msg(
+                    '已收到确认。\n<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "1": "按方案 A 推进实施"} -->'
+                ),
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("hold-settled", settled_rollout, turn_id="t1").stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before + 1)
+        self.assertIn("按方案 A 推进实施", send_calls(self.root)[-1])
+        sends_before = len(send_calls(self.root))
+
+        # 6a. Dispatched Codex worker calling request_user_input_async allows `{}` without blocking.
+        worker_async_rollout = self.write_rollout(
+            "hold-worker-async.jsonl",
+            [
+                {"type": "session_meta", "payload": {"id": "hold-worker"}},
+                user_msg("Your task ID is: task_999\nExecute task."),
+                *async_call("c1", "Worker question?"),
+                assistant_msg('<!-- pilot: {"scene": "NONE"} -->'),
+            ],
+        )
+        self.assertEqual(json.loads(self.stop_hook("hold-worker", worker_async_rollout, turn_id="t1").stdout), {})
+        self.assertEqual(len(send_calls(self.root)), sends_before)
+
+        # 6b. save_state failure fails open and logs `stop_hold_async_state_failed` (never loops).
+        fail_cid = "hold-state-fail"
+        self.assertEqual(
+            json.loads(
+                self.stop_hook(fail_cid, unwaited_rollout, turn_id="t1", stop_hook_active=True).stdout
+            ),
+            {},
+        )
+        self.assertTrue(state_path(self.state, fail_cid).is_file())
+        self.state.chmod(0o555)
+        try:
+            fail_res = json.loads(self.stop_hook(fail_cid, unwaited_rollout, turn_id="t1").stdout)
+        finally:
+            self.state.chmod(0o755)
+        self.assertEqual(fail_res, {})
+        self.assertNotIn("waited_async_question_turn_id", read_state(self.state, fail_cid))
+        self.assertIn(
+            f'"event": "stop_hold_async_state_failed", "cid": "{fail_cid}"',
+            (self.state / "pilot.log").read_text(encoding="utf-8"),
+        )
+
+        # 6c. mode == "off" allows `{}` without blocking.
+        self.additional_context(self.prompt_hook("hold-mode-off", ",mode off", unwaited_rollout, turn_id="t0"))
+        self.assertEqual(json.loads(self.stop_hook("hold-mode-off", unwaited_rollout, turn_id="t1").stdout), {})
+        self.assertNotIn("waited_async_question_turn_id", read_state(self.state, "hold-mode-off"))
         self.assertEqual(len(send_calls(self.root)), sends_before)
 
     def test_codex_missed_prompt_catchup_and_loop_compaction_reinjection(self) -> None:
