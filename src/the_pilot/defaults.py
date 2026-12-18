@@ -237,7 +237,7 @@ DEFAULT_SPECS = {'entry_order': list(UNIVERSAL_ENTRY_KEYS),
                                                 '1. **交付策略（真源 `profile.json` `scenes.deliver_strategy`）**：\n'
                                                 '{{DELIVER_STRATEGY_BINDING}}\n'
                                                 '按仓库 `AGENTS.md` / `CLAUDE.md`、runbook 与已授权技能执行剩余步骤（有发布交接按流程办理）。'
-                                                '发 prod 前须 `gate=pause` 确认（已授权告警/反馈通道除外）；`prod` E2E 与全量/批量套件须当轮明确要求。\n'
+                                                '发布 prod 前必须 `gate=pause`，人工确认一次；`prod` E2E 与全量/批量套件须当轮明确要求。\n'
                                                 '2. **迁移预检**：含回填、收紧约束或删表删列迁移，合入或发布前须只读核查目标环境孤儿行、延迟外键、历史枚举/版本值；不可访问记录未验证范围。\n'
                                                 '3. **主推与 Stage 4 强制交接（不重复已完成动作）**：\n'
                                                 '{{DELIVER_GUIDANCE}}\n'

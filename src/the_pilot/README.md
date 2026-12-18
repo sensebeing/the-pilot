@@ -106,8 +106,9 @@ its permissions, and any symlink. A skill root supplied to
 
 `SessionStart` announces the initial pane state and performs best-effort,
 24-hour-throttled pruning of stale `session-*.json` and `session-*.lock` files
-older than 14 days in `STATE_DIR` under non-blocking `flock` (leaving missing
-`STATE_DIR` untouched), and `PreToolUse`/`PostToolUse`
+older than 14 days in `STATE_DIR` via the shared `_file_lock` protocol (which
+verifies pathname `(st_dev, st_ino)` after `flock` and retries when detached,
+leaving missing `STATE_DIR` untouched), and `PreToolUse`/`PostToolUse`
 run the stateless interactive-picker OSC 7501 guard without acquiring locks,
 touching session state, or triggering local engine sync. The PreInvocation and eligible
 Stop hooks request a local engine sync before

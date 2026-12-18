@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from functools import partial
@@ -1131,6 +1132,8 @@ class CompilerTest(unittest.TestCase):
         self.assertIn("未清零禁跳过审查直接合入", review)
         self.assertNotIn("合入 main 并发 dev，然后执行相关链路的定向 E2E", review)
 
+        self.assertIn("发布 prod 前必须 `gate=pause`，人工确认一次", delivery)
+        self.assertNotIn("告警/反馈通道除外", delivery)
         self.assertIn("强制交接", delivery)
         self.assertIn("严禁输出 `scene=NONE`，必须路由到 `closeout-and-sync`（`gate=auto`）", delivery)
         self.assertNotIn("最后给我整体报告", delivery)
@@ -7248,6 +7251,93 @@ class EngineTest(unittest.TestCase):
             self.assertFalse(locked_stale_lock.exists())
             self.assertFalse(locked_orphan_lock.exists())
 
+    def test_file_lock_reacquires_live_inode_when_unlinked_and_replaced(self) -> None:
+        # Failure means a writer blocked on a lock file unlinked by pruning can
+        # enter its critical section on the detached inode while another writer
+        # locks the replacement pathname concurrently.
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "session-race.lock"
+            real_flock = fcntl.flock
+            waiting_on_detached = threading.Event()
+            waiting_on_replacement = threading.Event()
+            entered = threading.Event()
+            release_writer = threading.Event()
+            writer_inodes: list[tuple[int, int]] = []
+            writer_errors: list[BaseException] = []
+
+            first_handle = lock_path.open("a+", encoding="utf-8")
+            try:
+                real_flock(first_handle.fileno(), fcntl.LOCK_EX)
+                detached_id = (
+                    os.fstat(first_handle.fileno()).st_dev,
+                    os.fstat(first_handle.fileno()).st_ino,
+                )
+                replacement_id: list[tuple[int, int]] = []
+
+                def tracked_flock(fd: int, op: int) -> None:
+                    if op == fcntl.LOCK_EX:
+                        st = os.fstat(fd)
+                        ident = (st.st_dev, st.st_ino)
+                        if ident == detached_id:
+                            waiting_on_detached.set()
+                        elif replacement_id and ident == replacement_id[0]:
+                            waiting_on_replacement.set()
+                    real_flock(fd, op)
+
+                def writer() -> None:
+                    try:
+                        with runtime._file_lock(lock_path) as fd:
+                            st = os.fstat(fd)
+                            writer_inodes.append((st.st_dev, st.st_ino))
+                            entered.set()
+                            self.assertTrue(release_writer.wait(timeout=5.0))
+                    except BaseException as exc:
+                        writer_errors.append(exc)
+
+                with mock.patch.object(runtime.fcntl, "flock", side_effect=tracked_flock):
+                    thread = threading.Thread(target=writer)
+                    thread.start()
+                    self.assertTrue(waiting_on_detached.wait(timeout=5.0))
+
+                    # Keep first_handle open until replacement_handle exists so POSIX
+                    # cannot recycle detached_id's inode number for the replacement.
+                    lock_path.unlink()
+                    replacement_handle = lock_path.open("a+", encoding="utf-8")
+                    try:
+                        real_flock(replacement_handle.fileno(), fcntl.LOCK_EX)
+                        replacement_id.append(
+                            (
+                                os.fstat(replacement_handle.fileno()).st_dev,
+                                os.fstat(replacement_handle.fileno()).st_ino,
+                            )
+                        )
+                        self.assertNotEqual(replacement_id[0], detached_id)
+
+                        real_flock(first_handle.fileno(), fcntl.LOCK_UN)
+                        first_handle.close()
+
+                        self.assertTrue(waiting_on_replacement.wait(timeout=5.0))
+                        self.assertFalse(entered.is_set())
+                    finally:
+                        real_flock(replacement_handle.fileno(), fcntl.LOCK_UN)
+                        replacement_handle.close()
+
+                    self.assertTrue(entered.wait(timeout=5.0))
+                    release_writer.set()
+                    thread.join(timeout=5.0)
+                    self.assertFalse(thread.is_alive())
+            finally:
+                if not first_handle.closed:
+                    try:
+                        real_flock(first_handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    first_handle.close()
+
+            self.assertEqual(writer_errors, [])
+            live_stat = lock_path.stat()
+            self.assertEqual(writer_inodes, [(live_stat.st_dev, live_stat.st_ino)])
+
 
 class OscTargetResolutionTest(unittest.TestCase):
     """Control-terminal facts for the OSC 7501 program-status channel."""
@@ -7606,6 +7696,8 @@ class OscTargetResolutionTest(unittest.TestCase):
                 ),
             ),
         )
+        real_fstat = os.fstat
+
         for label, opened in cases:
             with self.subTest(case=label):
                 if log.exists():
@@ -7621,7 +7713,9 @@ class OscTargetResolutionTest(unittest.TestCase):
                 ), mock.patch.object(
                     runtime.os, "open", return_value=99
                 ), mock.patch.object(
-                    runtime.os, "fstat", return_value=opened
+                    runtime.os,
+                    "fstat",
+                    side_effect=lambda fd, result=opened: result if fd == 99 else real_fstat(fd),
                 ), mock.patch.object(
                     runtime.os, "close"
                 ) as close, mock.patch.object(
