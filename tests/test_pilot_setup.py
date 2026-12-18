@@ -7170,6 +7170,8 @@ class EngineTest(unittest.TestCase):
 
             stale_json = touch("session-stale001.json", old_ts)
             stale_lock = touch("session-stale001.lock", old_ts, "")
+            stale_json_no_lock = touch("session-nolock01.json", old_ts)
+            stale_json_no_lock_lock = state_dir / "session-nolock01.lock"
             stale_json_fresh_lock = touch("session-stale002.json", old_ts)
             fresh_paired_lock = touch("session-stale002.lock", fresh_ts, "")
             orphan_stale_lock = touch("session-orphan01.lock", old_ts, "")
@@ -7197,9 +7199,11 @@ class EngineTest(unittest.TestCase):
                     fcntl.flock(hold_session.fileno(), fcntl.LOCK_UN)
                     fcntl.flock(hold_orphan.fileno(), fcntl.LOCK_UN)
 
-            self.assertEqual(pruned, 3)
+            self.assertEqual(pruned, 4)
             self.assertFalse(stale_json.exists())
             self.assertFalse(stale_lock.exists())
+            self.assertFalse(stale_json_no_lock.exists())
+            self.assertFalse(stale_json_no_lock_lock.exists())
             self.assertFalse(stale_json_fresh_lock.exists())
             self.assertTrue(fresh_paired_lock.exists())
             self.assertFalse(orphan_stale_lock.exists())

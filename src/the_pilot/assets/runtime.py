@@ -2544,7 +2544,9 @@ def save_state(conversation_id: str, state: dict[str, Any]) -> bool:
 
 def _same_inode(fd: int, path: Path) -> bool:
     try:
-        return os.fstat(fd).st_ino == path.stat().st_ino
+        fd_stat = os.fstat(fd)
+        path_stat = path.stat()
+        return (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
     except OSError:
         return False
 
@@ -2562,6 +2564,7 @@ def _try_unlink_stale_session(json_path: Path, cutoff_ts: float) -> bool:
     try:
         if lock_path.is_symlink():
             return False
+        lock_existed = lock_path.exists()
         with lock_path.open("a+", encoding="utf-8") as handle:
             fd = handle.fileno()
             try:
@@ -2579,7 +2582,7 @@ def _try_unlink_stale_session(json_path: Path, cutoff_ts: float) -> bool:
                     return False
                 json_path.unlink(missing_ok=True)
                 try:
-                    if os.fstat(fd).st_mtime <= cutoff_ts:
+                    if (not lock_existed) or os.fstat(fd).st_mtime <= cutoff_ts:
                         lock_path.unlink(missing_ok=True)
                 except OSError:
                     pass
