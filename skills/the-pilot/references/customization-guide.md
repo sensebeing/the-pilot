@@ -20,7 +20,8 @@ The project overlay stays in the repository.
 ## Profile dimensions
 
 - `orchestration`: Tier-1 `coordinator_agent` (`agy`, alias `antigravity`, default;
-  or `codex`), ordered `worker_agents` and `review_agents`, and
+  `codex`; or `both`, aliases `agy,codex` / `codex,agy` / `antigravity,codex` /
+  `codex,antigravity`), ordered `worker_agents` and `review_agents`, and
   optional `worker_models`. Tier-2 `worker_agents` accepts `agy` (alias
   `antigravity`), `codex`, and `claude`. Orca launches AGY with `--agent antigravity`.
   `worker_models` stores a `model` and optional `effort` by agent, including
@@ -52,8 +53,8 @@ proposing custom shortcuts or scene guardrails; distillation filters machine-gen
 orchestration, account-switch recovery, and Dealer inbox messages and counts built-in
 `,rr` / `,loop` usage under `pilot_activity`.
 
-Select the Tier-1 coordinator with `pilot apply --coordinator-agent <agy|codex>`
-(accepting `antigravity` as an alias for `agy`). Set worker launch preferences with
+Select the Tier-1 coordinator with `pilot apply --coordinator-agent <agy|codex|both>`
+(accepting `antigravity` as an alias for `agy`, and `agy,codex` / `codex,agy` for `both`). Set worker launch preferences with
 repeatable `--worker-model` flags. For example,
 `pilot apply --worker-agents agy,codex,claude --worker-model agy=gemini-4-neon-high:high`
 sets AGY first and selects its model and effort. Use `<agent>=<model>` to set a

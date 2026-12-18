@@ -62,6 +62,14 @@ _COORDINATOR_TIER1_CLAUSES: dict[str, str] = {
         f"原生 **{AGENT_LABELS['codex']}**（`codex`，默认模型与账号由本机 `~/.codex/config.toml` / Magpie 配置管理）。"
         "**严禁以 `claude`/`agy` 启动或降级充当 Tier-1 主会话**。"
     ),
+    "both": (
+        f"原生 **{AGENT_LABELS['agy']}**（`antigravity`，直接 `agy --dangerously-skip-permissions`，"
+        "账户池由 Orca 与 `agy-switch` 管理，禁用 `magpie agy`；"
+        "顶层工作区先登记到 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`）"
+        f"或 **{AGENT_LABELS['codex']}**（`codex`，默认模型与账号由本机 `~/.codex/config.toml` / Magpie 配置管理），"
+        "两者均为合法 Tier-1 主会话按任务切换。"
+        "**严禁以 `claude` 启动或降级充当 Tier-1 主会话**。"
+    ),
 }
 
 
@@ -493,12 +501,12 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
 
 1. **第一步：任务性质二分类**：
    - **前置铁律**：先查同链路近 7~14 天修复史与端到端拓扑，定位唯一 owner 与最简根治；复发禁叠黑白名单、局部重试或补丁。
-   - **A 类 — 确定性收敛**：行为边界已由设计、契约、工程门禁、事实或明确授权唯一决定，不改变未获授权的安全门禁或跨模块/外部合同边界（含根因修复、冗余清理、回执/并发/超时及质量收敛）。`gate=auto` 逐步推进（定位 → 出详细方案 → 方案级架构 review → 编排实施），不得跳过方案设计或方案复审，不重复提问。
+   - **A 类 — 确定性收敛**：行为边界已由设计、契约、工程门禁、事实或明确授权唯一决定，不改变未获授权的安全门禁或跨模块/外部合同边界（含根因修复、冗余清理、回执/并发/超时及质量收敛）。`gate=auto` 按体量推进（轻量局部修复定位后同轮完成方案与自审定稿，重量改动分步完成方案与复审，均不得跳过方案设计或方案复审），不重复提问。
    - **B 类 — 方案与设计裁决**：0→1 新功能/机制/工作流、未定义产品/交互取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界。按当前仓库 AGENTS.md 与最简架构规则主动澄清：讲清背景、利弊对比、不变量、替代保护与推荐理由（禁纯文本列选项停在 `gate=pause` 等催促），最简方案置首标 `(Recommended)`，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；所有进度均沿用此边界：B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进，prod 发布、未授权真实 E2E 除外。
    - **简化边界**：历史提交/合同不豁免最简架构；讲清不变量与唯一 owner 替代保护，授权按 A/B 分类不重复裁决。
 2. **第二步：场景与 Prompt（真源 `scenes/*.md`）**：{routing}
 3. **第三步：可见建议与唯一隐藏标签**：正文显示 `- **,1（主推）**：<主推>`，可选 `- **,2（备选）**：<备选>`/`- **,3（备选）**：<备选>`。
-   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省 "2"，非法/多标签/冲突清空建议）。`gate=auto` 仅用于默认 auto 的 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答或结案输出 `<!-- pilot: {{"scene": "NONE"}} -->`（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
+   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省 "2"，非法/多标签/冲突清空建议）。`gate=auto` 仅用于默认 auto 的 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
    - `,rr [聚焦]` 单波次复审并清循环；`,loop [1-5] [目标]`（默认 3，含 `status`/`off`）有界多波收敛，标签可附 `"loop": "next"|"done"`（等唤醒 `scene=NONE` 保留循环；清零/微瑕/末波 `"scene":"NONE","loop":"done"`；有实质改动收尾且有余波 `plan-and-orchestrate`+`"loop":"next"`，运行时硬限）。
 
 场景真源 `scenes/*.md`；改动后 `pilot sync`。"""
@@ -715,6 +723,7 @@ def _render_scene_file(name: str, profile: dict[str, Any], *, project: dict[str,
     strategy = profile["scenes"]["deliver_strategy"]
     deliver = specs['deliver_content'][strategy]
     guardrails = profile["scenes"]["guardrails"]
+    review_priority = format_agent_order(profile["orchestration"]["review_agents"])
     description = str(spec["description"])
     description = description.replace("{{DELIVER_COMPLETION}}", deliver["completion"])
     description = description.replace("{{FEEDBACK_TRIGGER}}", "")
@@ -726,8 +735,7 @@ def _render_scene_file(name: str, profile: dict[str, Any], *, project: dict[str,
     body = body.replace("{{DELIVER_GUIDANCE}}", deliver["guidance"])
     body = body.replace("{{DELIVER_ALTERNATIVES}}", deliver["alternatives"])
     body = body.replace("{{DELIVER_EXAMPLES}}", deliver["examples"])
-    body = body.replace("{{RE_REVIEW_PROGRESS}}", deliver["re_review_progress"])
-    body = body.replace("{{RE_REVIEW_ALT}}", deliver["re_review_alt"])
+    body = body.replace("{{REVIEW_PRIORITY}}", review_priority)
     body = body.replace("{{FEEDBACK_CLOSEOUT_BLOCK}}", "").replace("{{FEEDBACK_REPLY_EXAMPLES}}", "")
     body = body.replace("{{CUSTOM_GUARDRAILS}}", _custom_guardrails(guardrails))
     meta = [
