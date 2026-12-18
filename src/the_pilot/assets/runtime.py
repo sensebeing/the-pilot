@@ -68,6 +68,9 @@ STATE_DIR = Path(
 ).expanduser()
 LOG_PATH = STATE_DIR / "pilot.log"
 LOG_ROTATE_BYTES = 512 * 1024
+STATE_PRUNE_MAX_AGE_DAYS = 14
+STATE_PRUNE_MIN_INTERVAL_SECONDS = 86400
+STATE_PRUNE_STAMP_NAME = ".prune.stamp"
 # The installer gives its own ``apply`` child 30 s; this outer deadline must be
 # longer so a legitimate repair always finishes before the hook may kill it.
 LOCAL_SYNC_TIMEOUT_SECONDS = 45
@@ -2539,6 +2542,133 @@ def save_state(conversation_id: str, state: dict[str, Any]) -> bool:
     return save_json(session_path(conversation_id), state)
 
 
+def _same_inode(fd: int, path: Path) -> bool:
+    try:
+        return os.fstat(fd).st_ino == path.stat().st_ino
+    except OSError:
+        return False
+
+
+def _try_unlink_stale_session(json_path: Path, cutoff_ts: float) -> bool:
+    """Unlink one stale ``session-*.json`` (and its stale lock) under ``LOCK_NB``."""
+    try:
+        if json_path.is_symlink() or not json_path.is_file():
+            return False
+        if json_path.stat().st_mtime > cutoff_ts:
+            return False
+    except OSError:
+        return False
+    lock_path = json_path.with_suffix(".lock")
+    try:
+        if lock_path.is_symlink():
+            return False
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            fd = handle.fileno()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            try:
+                if not _same_inode(fd, lock_path):
+                    return False
+                try:
+                    json_stat = json_path.stat()
+                except FileNotFoundError:
+                    return False
+                if json_stat.st_mtime > cutoff_ts:
+                    return False
+                json_path.unlink(missing_ok=True)
+                try:
+                    if os.fstat(fd).st_mtime <= cutoff_ts:
+                        lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return True
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        return False
+
+
+def _try_unlink_orphan_lock(lock_path: Path, cutoff_ts: float) -> bool:
+    """Unlink one stale orphan ``session-*.lock`` (no matching ``.json``) under ``LOCK_NB``."""
+    json_path = lock_path.with_suffix(".json")
+    try:
+        if lock_path.is_symlink() or not lock_path.is_file():
+            return False
+        if json_path.exists() or json_path.is_symlink():
+            return False
+        if lock_path.stat().st_mtime > cutoff_ts:
+            return False
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            if not _same_inode(fd, lock_path):
+                return False
+            if json_path.exists() or json_path.is_symlink():
+                return False
+            if os.fstat(fd).st_mtime > cutoff_ts:
+                return False
+            lock_path.unlink(missing_ok=True)
+            return True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _touch_prune_stamp(stamp_path: Path, now: float) -> None:
+    temp = stamp_path.with_name(f".prune.stamp.{os.getpid()}.tmp")
+    try:
+        temp.write_text(f"{now:.6f}\n", encoding="utf-8")
+        os.replace(temp, stamp_path)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def _prune_stale_state_files(
+    max_age_days: int = STATE_PRUNE_MAX_AGE_DAYS,
+    min_interval_seconds: int = STATE_PRUNE_MIN_INTERVAL_SECONDS,
+) -> int:
+    """Best-effort, throttled pruning of stale ``session-*.json`` and ``.lock`` files."""
+    try:
+        if not STATE_DIR.is_dir():
+            return 0
+        now = time.time()
+        stamp_path = STATE_DIR / STATE_PRUNE_STAMP_NAME
+        if min_interval_seconds > 0:
+            try:
+                if now - stamp_path.stat().st_mtime < min_interval_seconds:
+                    return 0
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return 0
+        cutoff_ts = now - max_age_days * 86400
+        pruned = 0
+        for json_path in sorted(STATE_DIR.glob("session-*.json")):
+            if _try_unlink_stale_session(json_path, cutoff_ts):
+                pruned += 1
+        for lock_path in sorted(STATE_DIR.glob("session-*.lock")):
+            if _try_unlink_orphan_lock(lock_path, cutoff_ts):
+                pruned += 1
+        _touch_prune_stamp(stamp_path, now)
+        return pruned
+    except OSError:
+        return 0
+
+
 def turn_identity(steps: list[dict[str, Any]]) -> str:
     last_user_index = -1
     last_planner = ""
@@ -4853,6 +4983,7 @@ def run_hook(event: str, *, host: str = "agy") -> int:
             if event == "SessionStart":
                 initial_input = extract_user_text(str(payload.get("lastUserInput") or ""))
                 emit_osc_7501(OSC_7501_WORKING if initial_input else OSC_7501_DONE)
+                _prune_stale_state_files()
                 print("{}", flush=True)
                 return 0
             if event in ("PreToolUse", "PostToolUse"):

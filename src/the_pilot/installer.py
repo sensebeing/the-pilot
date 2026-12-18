@@ -50,6 +50,7 @@ from .defaults import (
     LOCK_NAME,
     MODES,
     PILOT_SUBDIR,
+    coordinator_cli_names,
 )
 
 
@@ -190,7 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply_parser.add_argument("--mode", choices=MODES)
     apply_parser.add_argument("--max-turns", type=int)
-    apply_parser.add_argument("--coordinator-agent")
+    apply_parser.add_argument(
+        "--coordinator-agent",
+        help="Tier-1 主会话（agy|codex|both，兼容 antigravity 与 agy,codex）",
+    )
     apply_parser.add_argument("--worker-agents")
     apply_parser.add_argument(
         "--worker-model", dest="worker_models", action="append", metavar="AGENT=MODEL[:EFFORT]",
@@ -1825,7 +1829,7 @@ def has_pilot_hook_group(hooks_path: Path) -> bool:
 def missing_cli_warnings(profile: dict[str, Any]) -> list[str]:
     warnings = []
     agents = [
-        profile["orchestration"]["coordinator_agent"],
+        *coordinator_cli_names(profile["orchestration"]["coordinator_agent"]),
         *profile["orchestration"]["worker_agents"],
         *profile["orchestration"]["review_agents"],
     ]

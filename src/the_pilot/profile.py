@@ -251,12 +251,13 @@ def _coordinator_agent(value: Any) -> str:
     if value is None:
         return COORDINATOR_AGENTS[0]
     if isinstance(value, str):
-        normalized = COORDINATOR_AGENT_ALIASES.get(value.strip().lower())
+        key = ",".join(part.strip() for part in value.lower().split(","))
+        normalized = COORDINATOR_AGENT_ALIASES.get(key)
         if normalized is not None:
             return normalized
     raise ProfileError(
         f"orchestration.coordinator_agent 必须是 {list(COORDINATOR_AGENTS)} 之一"
-        f"（'agy' 兼容 'antigravity'），实际为 {value!r}"
+        f"（'agy' 兼容 'antigravity'，'both' 兼容 'agy,codex' / 'codex,agy'），实际为 {value!r}"
     )
 
 

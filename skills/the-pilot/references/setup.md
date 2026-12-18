@@ -24,7 +24,7 @@ To register the skill globally across coding agents, run
    guardrail, and shortcut automations (`custom_entry`, `custom_comma`,
    `deliver_strategy`, or `.pilot/project.json` overlay updates) from that
    evidence. Ask about the four dimensions, keeping an existing profile as the
-   starting point: orchestration worker/review priorities; pilot mode/turn
+   starting point: orchestration coordinator (`agy|codex|both`)/worker/review priorities; pilot mode/turn
    limit; enabled scenes/delivery policy/guardrails;
    entry shortcuts/custom commands/template overrides. Present a recommended
    option first. Do not assume permission to send mail or deploy production.
@@ -40,7 +40,7 @@ To register the skill globally across coding agents, run
    of enabled shortcuts, modes, worker selection, sync and recovery.
 
 `apply` preserves other Hook groups, unmanaged GEMINI.md / AGENTS.md / CLAUDE.md prose, and custom scenes.
-For Antigravity, it registers `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`, and the installed runtime owns the paired OSC 7501 activity and OSC 2 title frames used by Orca.
+For Antigravity, it registers `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`; the installed runtime owns the paired OSC 7501 activity and OSC 2 title frames used by Orca, and `SessionStart` performs throttled, race-safe pruning of stale session state files in `state/`.
 On the default Gemini root, `apply` manages the AGY shell startup block in `~/.zshenv` and existing bash or POSIX shell startup files (never wrapping `codex`), and when `~/.codex` exists, symmetrically writes the full `THE_PILOT_PROFILE` block to `~/.codex/AGENTS.md` and appends `UserPromptSubmit` and `Stop` hooks to `~/.codex/hooks.json` without reordering existing hooks or modifying `~/.codex/config.toml` (remind the user to approve newly added Codex hooks once via `/hooks`). `pilot status` reports block and hook drift.
 `pilot uninstall` removes owned files, including any obsolete project snapshot.
 It strips managed guidance blocks, shell blocks, and AGY/Codex Turn Pilot hook entries while retaining user files and other hooks.

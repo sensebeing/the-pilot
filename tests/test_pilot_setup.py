@@ -34,7 +34,13 @@ from the_pilot import installer
 from the_pilot.assets import runtime
 from the_pilot.distill import distill_chat_history
 from the_pilot.profile import resolve_profile as resolve_user_profile, normalize_comma_alias
-from the_pilot.defaults import DEFAULT_SPECS, DELIVER_STRATEGIES, HARNESS_ORCHESTRATION_SENTENCE
+from the_pilot.defaults import (
+    DEFAULT_SPECS,
+    DELIVER_STRATEGIES,
+    HARNESS_ORCHESTRATION_SENTENCE,
+    PIPELINE_STAGE_CONTRACTS,
+    coordinator_cli_names,
+)
 from the_pilot.project import ProfileError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -593,6 +599,14 @@ class CompilerTest(unittest.TestCase):
             (" Antigravity ", "agy"),
             ("codex", "codex"),
             (" Codex ", "codex"),
+            ("both", "both"),
+            (" BOTH ", "both"),
+            ("agy,codex", "both"),
+            ("codex,agy", "both"),
+            (" Agy , Codex ", "both"),
+            ("antigravity,codex", "both"),
+            ("codex,antigravity", "both"),
+            (" Codex , Antigravity ", "both"),
         ):
             with self.subTest(value=value):
                 profile = resolve_profile(
@@ -603,7 +617,7 @@ class CompilerTest(unittest.TestCase):
                 self.assertEqual(
                     profile["orchestration"]["coordinator_agent"], expected
                 )
-        for value in ("claude", "gemini", ""):
+        for value in ("claude", "gemini", "", "agy,claude", "agy,agy", "agy,"):
             with self.subTest(value=value):
                 with self.assertRaises(ProfileError):
                     resolve_profile(
@@ -793,6 +807,74 @@ class CompilerTest(unittest.TestCase):
                     runtime.update_orchestration_guidance(block, target), expected
                 )
 
+    def test_dual_coordinator_both_renders_agy_and_codex_and_expands_cli_checks(self) -> None:
+        # Failure means coordinator_agent="both" contradicts either AGY or Codex
+        # Tier-1 rules, drifts across `,worker` hot-switch, or checks literal
+        # "both" instead of ("agy", "codex") in missing_cli_warnings.
+        both_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={
+                "orchestration": {
+                    "coordinator_agent": "codex,antigravity",
+                    "worker_agents": ["claude"],
+                    "review_agents": ["claude"],
+                }
+            },
+        )
+        self.assertEqual(both_profile["orchestration"]["coordinator_agent"], "both")
+        self.assertEqual(coordinator_cli_names("both"), ("agy", "codex"))
+        section = profile_compiler.render_orchestration_section(both_profile)
+        for required in (
+            "原生 **AGY**（`antigravity`，直接 `agy --dangerously-skip-permissions`",
+            "或 **Codex**（`codex`，默认模型与账号由本机 `~/.codex/config.toml` / Magpie 配置管理）",
+            "两者均为合法 Tier-1 主会话按任务切换。",
+            "**严禁以 `claude` 启动或降级充当 Tier-1 主会话**。",
+        ):
+            self.assertIn(required, section)
+        for forbidden in (
+            "严禁以 `claude`/`codex` 启动或降级充当 Tier-1 主会话",
+            "严禁以 `claude`/`agy` 启动或降级充当 Tier-1 主会话",
+        ):
+            self.assertNotIn(forbidden, section)
+
+        bundle = profile_compiler.compile_bundle(both_profile)
+        codex_doc = profile_compiler.merge_codex_agents_md("", bundle.gemini_block)
+        self.assertIn("两者均为合法 Tier-1 主会话按任务切换。", codex_doc)
+        self.assertIn("**严禁以 `claude` 启动或降级充当 Tier-1 主会话**。", codex_doc)
+        self.assertNotIn("ask_question", codex_doc)
+
+        block_before = profile_compiler.render_orchestration_block(both_profile)
+        target_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={
+                "orchestration": {
+                    "coordinator_agent": "both",
+                    "worker_agents": ["agy", "codex"],
+                    "review_agents": ["claude"],
+                }
+            },
+        )
+        self.assertEqual(
+            runtime.update_orchestration_guidance(block_before, ["agy", "codex"]),
+            profile_compiler.render_orchestration_block(target_profile),
+        )
+
+        checked: list[str] = []
+
+        def fake_which(name: str) -> str:
+            checked.append(name)
+            return "" if name in {"agy", "codex"} else f"/usr/bin/{name}"
+
+        with mock.patch.object(installer.shutil, "which", side_effect=fake_which):
+            warnings = installer.missing_cli_warnings(both_profile)
+        self.assertNotIn("both", checked)
+        self.assertIn("agy", checked)
+        self.assertIn("codex", checked)
+        self.assertTrue(any("`agy`" in item for item in warnings), warnings)
+        self.assertTrue(any("`codex`" in item for item in warnings), warnings)
+
     def test_orchestration_delegates_heavy_verification_and_bounds_reader_load(self) -> None:
         # Failure means Tier-1 Coordinators regain ownership of heavy
         # verification and long waits, short Orca messages pay a draft-file
@@ -929,7 +1011,7 @@ class CompilerTest(unittest.TestCase):
         for clause in (
             "提问未答",
             "，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；",
-            '异步提问未答或结案输出 `<!-- pilot: {"scene": "NONE"} -->`',
+            '异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {"scene": "NONE"} -->` 结尾',
         ):
             self.assertIn(clause, universal)
 
@@ -940,15 +1022,18 @@ class CompilerTest(unittest.TestCase):
             plan_scene,
         )
         # Failure means diagnosis can skip design/review and trigger coding;
-        # both universal and project guidance must preserve progression and the
-        # same authorization boundary at every stage.
+        # both universal and project guidance must preserve lightweight/heavyweight
+        # pacing and the same authorization boundary at every stage.
         for scene in (plan_scene, profile_compiler.compile_bundle(
             resolve_user_profile(self.base, preset="recommended")
         ).scenes["01-plan-and-orchestrate.md"]):
             steps = [scene.index(f"**进度 {step}") for step in ("①", "②", "③")]
             self.assertEqual(steps, sorted(steps))
             for clause in (
-                "按当前实际进度单步递进，严禁跳步合并",
+                "按体量分级递进",
+                "轻量级",
+                "重量级",
+                "严禁跳步合并",
                 "严禁直接编排子工作区改代码",
                 "产出详细的工程架构修复/收敛方案",
                 "严禁未经方案 review 直接启动实施",
@@ -964,8 +1049,8 @@ class CompilerTest(unittest.TestCase):
             self.assertNotIn("进度 ①、② 默认 `gate=auto`", scene)
         self.assertIn("B 类方案/裁决未确认标 `gate=pause`", universal)
         self.assertIn("已确认边界内 `gate=auto` 单步递进", universal)
-        self.assertIn("定位 → 出详细方案 → 方案级架构 review → 编排实施", universal)
-        self.assertIn("不得跳过方案设计或方案复审", universal)
+        self.assertIn("轻量局部修复定位后同轮完成方案与自审定稿，重量改动分步完成方案与复审", universal)
+        self.assertIn("均不得跳过方案设计或方案复审", universal)
         self.assertLess(len(bundle.gemini_block.encode("utf-8")), 20000)
 
     def test_compiled_scenes_require_zero_based_design_and_whole_module_review(self) -> None:
@@ -1013,6 +1098,61 @@ class CompilerTest(unittest.TestCase):
                     self.assertIn(clause, bundle.gemini_block)
                 if project is not None:
                     self.assertIn("Dev 反馈/线上报警等修复任务", review)
+
+    def test_upgraded_four_scenes_and_pipeline_stage_contracts(self) -> None:
+        # Failure means upgraded scene pacing, dynamic {{REVIEW_PRIORITY}}
+        # injection, retired re_review_* keys, Stage 3->4 handoff, or Stage 4
+        # exit checklist regressed or diverged from PIPELINE_STAGE_CONTRACTS.
+        for strategy, entry in DEFAULT_SPECS["deliver_content"].items():
+            with self.subTest(strategy=strategy):
+                self.assertNotIn("re_review_alt", entry)
+                self.assertNotIn("re_review_progress", entry)
+                for field, value in entry.items():
+                    self.assertNotIn("最后给我整体报告", value, f"{strategy}.{field}")
+                    if field in {"guidance", "examples", "fallback"}:
+                        self.assertIn("完成后汇报验证证据并转入收尾同步", value)
+
+        custom_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={"orchestration": {"review_agents": ["claude", "codex"]}},
+        )
+        bundle = profile_compiler.compile_bundle(custom_profile)
+        plan = bundle.scenes["01-plan-and-orchestrate.md"]
+        review = bundle.scenes["02-architecture-re-review.md"]
+        delivery = bundle.scenes["03-deliver-and-verify.md"]
+        closeout = bundle.scenes["04-closeout-and-sync.md"]
+        for name, text in bundle.scenes.items():
+            self.assertNotIn("{{", text, name)
+
+        self.assertIn("非实施边界", plan)
+        self.assertIn("纯研究", plan)
+        self.assertIn("Claude Code > Codex", review)
+        self.assertIn("未清零禁跳过审查直接合入", review)
+        self.assertNotIn("合入 main 并发 dev，然后执行相关链路的定向 E2E", review)
+
+        self.assertIn("强制交接", delivery)
+        self.assertIn("严禁输出 `scene=NONE`，必须路由到 `closeout-and-sync`（`gate=auto`）", delivery)
+        self.assertNotIn("最后给我整体报告", delivery)
+
+        for clause in (
+            "## 四项退出清单",
+            "1. **文档与台账同步**",
+            "2. **已授权结案与回执**",
+            "3. **协作资源回收**",
+            "worker-release",
+            "worker-list --terminal-state reclaimable",
+            "session-owned",
+            "4. **最终报告与退出**",
+            "最终整体报告",
+            '<!-- pilot: {"scene": "NONE"} -->',
+        ):
+            self.assertIn(clause, closeout)
+
+        self.assertIn("轻量单模块修复", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
+        self.assertIn("独立架构审查", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
+        self.assertIn("closeout-and-sync", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
+        self.assertIn("四项退出清单", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["deliverable"])
 
     def test_compiled_byte_budget_across_presets_and_strategies(self) -> None:
         # Failure means generated instructions exceed the reserved GEMINI.md
@@ -7006,6 +7146,104 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(native_boot.returncode, 0, native_boot.stderr)
         self.assertFalse(native_target.exists())
 
+    def test_prune_stale_state_files_enforces_age_locks_and_throttle(self) -> None:
+        # Failure means stale session-*.json/.lock files accumulate forever,
+        # fresh or actively locked sessions get deleted, or 24h throttling fails.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing_dir = root / "missing-state"
+            with mock.patch.object(runtime, "STATE_DIR", missing_dir):
+                self.assertEqual(runtime._prune_stale_state_files(), 0)
+                self.assertFalse(missing_dir.exists())
+
+            state_dir = root / "state"
+            state_dir.mkdir()
+            now = time.time()
+            old_ts = now - 20 * 86400
+            fresh_ts = now - 2 * 86400
+
+            def touch(name: str, mtime: float, content: str = "{}") -> Path:
+                path = state_dir / name
+                path.write_text(content, encoding="utf-8")
+                os.utime(path, (mtime, mtime))
+                return path
+
+            stale_json = touch("session-stale001.json", old_ts)
+            stale_lock = touch("session-stale001.lock", old_ts, "")
+            stale_json_fresh_lock = touch("session-stale002.json", old_ts)
+            fresh_paired_lock = touch("session-stale002.lock", fresh_ts, "")
+            orphan_stale_lock = touch("session-orphan01.lock", old_ts, "")
+            orphan_fresh_lock = touch("session-orphan02.lock", fresh_ts, "")
+            fresh_json = touch("session-fresh001.json", fresh_ts)
+            fresh_lock = touch("session-fresh001.lock", fresh_ts, "")
+            locked_stale_json = touch("session-locked01.json", old_ts)
+            locked_stale_lock = touch("session-locked01.lock", old_ts, "")
+            locked_orphan_lock = touch("session-locked02.lock", old_ts, "")
+            pilot_log = touch("pilot.log", old_ts, "log\n")
+            corrupt_backup = touch("session-stale001.json.corrupt-123", old_ts)
+
+            with (
+                locked_stale_lock.open("a+", encoding="utf-8") as hold_session,
+                locked_orphan_lock.open("a+", encoding="utf-8") as hold_orphan,
+                mock.patch.object(runtime, "STATE_DIR", state_dir),
+            ):
+                fcntl.flock(hold_session.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(hold_orphan.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    pruned = runtime._prune_stale_state_files(
+                        max_age_days=14, min_interval_seconds=86400
+                    )
+                finally:
+                    fcntl.flock(hold_session.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(hold_orphan.fileno(), fcntl.LOCK_UN)
+
+            self.assertEqual(pruned, 3)
+            self.assertFalse(stale_json.exists())
+            self.assertFalse(stale_lock.exists())
+            self.assertFalse(stale_json_fresh_lock.exists())
+            self.assertTrue(fresh_paired_lock.exists())
+            self.assertFalse(orphan_stale_lock.exists())
+            self.assertTrue(orphan_fresh_lock.exists())
+            self.assertTrue(fresh_json.exists())
+            self.assertTrue(fresh_lock.exists())
+            self.assertTrue(locked_stale_json.exists())
+            self.assertTrue(locked_stale_lock.exists())
+            self.assertTrue(locked_orphan_lock.exists())
+            self.assertTrue(pilot_log.exists())
+            self.assertTrue(corrupt_backup.exists())
+            stamp = state_dir / ".prune.stamp"
+            self.assertTrue(stamp.is_file())
+
+            # Second sweep within 24h throttle skips even unlocked stale files.
+            with mock.patch.object(runtime, "STATE_DIR", state_dir):
+                self.assertEqual(
+                    runtime._prune_stale_state_files(
+                        max_age_days=14, min_interval_seconds=86400
+                    ),
+                    0,
+                )
+            self.assertTrue(locked_stale_json.exists())
+            self.assertTrue(locked_orphan_lock.exists())
+
+            # Aging .prune.stamp past 24h allows SessionStart to prune them.
+            os.utime(stamp, (old_ts, old_ts))
+            osc_target = root / "osc.log"
+            proc = run_engine(
+                self.root,
+                self.gemini,
+                state_dir,
+                "hook",
+                "--event",
+                "SessionStart",
+                stdin="{}",
+                extra_env={"THE_PILOT_OSC_TARGET": str(osc_target)},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), {})
+            self.assertFalse(locked_stale_json.exists())
+            self.assertFalse(locked_stale_lock.exists())
+            self.assertFalse(locked_orphan_lock.exists())
+
 
 class OscTargetResolutionTest(unittest.TestCase):
     """Control-terminal facts for the OSC 7501 program-status channel."""
@@ -8102,6 +8340,34 @@ class GlobalGuidanceTest(unittest.TestCase):
             any("`codex`" in warning for warning in warnings),
             warnings,
         )
+
+    def test_apply_coordinator_agent_both_syncs_global_guidance_without_drift(self) -> None:
+        # Failure means `pilot apply --coordinator-agent agy,codex` fails to
+        # persist "both", leaves GEMINI.md/CLAUDE.md/AGENTS.md out of sync, or
+        # emits contradictory Tier-1 exclusions.
+        self.seed_guidance()
+        report = self.default_apply("--preset", "recommended", "--coordinator-agent", "agy,codex")
+        self.assertEqual(report["coordinator_agent"], "both")
+
+        persisted = read_json(self.gemini / PROFILE_REL)
+        self.assertEqual(persisted["orchestration"]["coordinator_agent"], "both")
+
+        expected_section = profile_compiler.render_orchestration_section(persisted)
+        gemini_text = (self.gemini / GEMINI_REL).read_text(encoding="utf-8")
+        self.assertIn(expected_section, gemini_text)
+        self.assertIn("两者均为合法 Tier-1 主会话按任务切换。", gemini_text)
+        self.assertIn("**严禁以 `claude` 启动或降级充当 Tier-1 主会话**。", gemini_text)
+
+        agents_text = (self.home / ".codex/AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("两者均为合法 Tier-1 主会话按任务切换。", agents_text)
+        self.assertNotIn("ask_question", agents_text)
+
+        claude_text = (self.home / ".claude/CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("两者均为合法 Tier-1 主会话按任务切换。", claude_text)
+
+        status_result = run_setup_default(self.root, "status")
+        self.assertEqual(status_result.returncode, 0, status_result.stderr)
+        self.assertEqual(json.loads(status_result.stdout)["drift"], [])
 
     def strip_managed_blocks(self) -> None:
         for path in self.guidance:

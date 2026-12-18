@@ -1,6 +1,6 @@
 # Module ownership
 
-- `defaults.py`: universal built-in presets, `PIPELINE_STAGE_CONTRACTS`, host subpath constants, re-exported `PILOT_HOSTS` vocabulary, and project-neutral templates.
+- `defaults.py`: universal built-in presets, `PIPELINE_STAGE_CONTRACTS`, `COORDINATOR_AGENTS` / `coordinator_cli_names`, host subpath constants, re-exported `PILOT_HOSTS` vocabulary, and project-neutral templates.
 - `project.py`: pure overlay normalization and composition for explicit library callers.
 - `profile.py`: durable user preference normalization and preset resolution.
 - `compiler.py`: pure rendering and managed-document merges; no IO. It compiles the AGY `the-pilot` hook group (flat `SessionStart`/`PreInvocation`/`Stop` entries plus grouped `PreToolUse`/`PostToolUse` entries importing `INTERACTIVE_PICKER_HOOK_MATCHER` from `assets/runtime.py`), merges and strips the full `THE_PILOT_PROFILE` block in `~/.codex/AGENTS.md` (migrating existing `THE_PILOT_ORCHESTRATION` blocks or single legacy headings in place, and adapting the Codex profile block in `merge_codex_agents_md` with the Codex `request_user_input_async` + `clock.sleep` picker-hold rule above `SCENES_BEGIN` without changing `GEMINI.md` or shortcut templates), and strips or re-exports Turn Pilot's `UserPromptSubmit`/`Stop` `~/.codex/hooks.json` helpers (importing and re-exporting `CODEX_HOOK_EVENTS`, `is_codex_pilot_hook_command`, `is_codex_pilot_hook_entry`, `merge_codex_hooks_json`, and `has_codex_pilot_hooks` from `assets/runtime.py`) without reordering existing hooks or touching Codex trust configuration.
@@ -104,7 +104,10 @@ shell block drift, and `uninstall` strips the block while retaining each file,
 its permissions, and any symlink. A skill root supplied to
 `self-update --home-dir` leaves shell ownership tied to the default Gemini root.
 
-`SessionStart` announces the initial pane state, and `PreToolUse`/`PostToolUse`
+`SessionStart` announces the initial pane state and performs best-effort,
+24-hour-throttled pruning of stale `session-*.json` and `session-*.lock` files
+older than 14 days in `STATE_DIR` under non-blocking `flock` (leaving missing
+`STATE_DIR` untouched), and `PreToolUse`/`PostToolUse`
 run the stateless interactive-picker OSC 7501 guard without acquiring locks,
 touching session state, or triggering local engine sync. The PreInvocation and eligible
 Stop hooks request a local engine sync before
