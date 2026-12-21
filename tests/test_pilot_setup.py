@@ -4482,18 +4482,20 @@ class EngineTest(unittest.TestCase):
     def test_pre_dispatch_invalid_sync_question_superseded_by_later_settled_retry(
         self,
     ) -> None:
-        """Pre-dispatch INVALID synchronous question calls do not block once retried and settled.
+        """Pre-dispatch INVALID sync questions with invalid-argument provenance do not block once retried and settled.
 
         Failure means a malformed synchronous question rejected before dispatch
-        (`status == "INVALID"`) permanently suppresses Turn Pilot suggestions
-        and auto-submit even after a strictly later planner step retries the
-        question and receives a settled `DONE` answer receipt.
-        resident-fact: ask-question: 同回合中预检拒绝（status=INVALID，含 schema
-        拒绝与空参）的同步提问在被严格更晚 PLANNER_RESPONSE 中已正向结算的同步提问
-        取代后，不再阻断建议与自动续推。
+        (`status == "INVALID"` with `invalid_question_args` or host `error`
+        starting with `"invalid arguments:"`) permanently suppresses Turn Pilot
+        suggestions and auto-submit even after a strictly later planner step
+        retries the question and receives a settled `DONE` answer receipt.
+        resident-fact: ask-question: 同回合中具明确预检参数拒绝证据（status=INVALID
+        且为缺 question/空参导致的 invalid_question_args，或宿主 error 以
+        "invalid arguments:" 开头）的同步提问，在被严格更晚 PLANNER_RESPONSE 中
+        已正向结算的同步提问取代后，不再阻断建议与自动续推。
         """
         ask_valid = {"name": "ask_question", **ask_args(1)}
-        ask_schema_rejected = {
+        ask_missing_question = {
             "name": "ask_question",
             "args": {"questions": [{"options": ["A", "B"]}]},
         }
@@ -4502,6 +4504,12 @@ class EngineTest(unittest.TestCase):
             "type": "TOOL_RESPONSE",
             "status": "INVALID",
             "content": "missing required property: question",
+        }
+        invalid_args_error_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "error": "invalid arguments:\n- at '/questions/0': missing property 'options'",
+            "content": "",
         }
         settled_resp = {
             "type": "TOOL_RESPONSE",
@@ -4514,13 +4522,13 @@ class EngineTest(unittest.TestCase):
         }
         cases = (
             (
-                "schema-rejected-then-settled",
+                "missing-question-invalid-then-settled",
                 [
                     {"type": "USER_INPUT", "content": "选哪个方案"},
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "请确认方案。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_missing_question],
                     },
                     invalid_resp,
                     {
@@ -4552,13 +4560,32 @@ class EngineTest(unittest.TestCase):
                 ],
             ),
             (
+                "valid-question-host-invalid-args-error-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认方案。",
+                        "tool_calls": [ask_valid],
+                    },
+                    invalid_args_error_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "重新发起确认。",
+                        "tool_calls": [ask_valid],
+                    },
+                    settled_resp,
+                    final_reply,
+                ],
+            ),
+            (
                 "multiple-invalid-retries-then-settled",
                 [
                     {"type": "USER_INPUT", "content": "选哪个方案"},
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "第 1 次尝试。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_missing_question],
                     },
                     invalid_resp,
                     {
@@ -4569,7 +4596,13 @@ class EngineTest(unittest.TestCase):
                     invalid_resp,
                     {
                         "type": "PLANNER_RESPONSE",
-                        "content": "第 3 次重试。",
+                        "content": "第 3 次尝试。",
+                        "tool_calls": [ask_valid],
+                    },
+                    invalid_args_error_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 4 次重试。",
                         "tool_calls": [ask_valid],
                     },
                     settled_resp,
@@ -4599,19 +4632,22 @@ class EngineTest(unittest.TestCase):
                 )
 
     def test_invalid_retry_safety_boundaries_still_block(self) -> None:
-        """Unsuperseded INVALID and all non-INVALID unsettled calls continue to block.
+        """Schema-valid INVALID without provenance, unsuperseded INVALID, and non-INVALID calls continue to block.
 
         Failure means the pre-dispatch `INVALID` retry carve-out leaks into
-        unretried `INVALID` calls, same-step parallel calls, later failures
-        after a settled answer, open pickers, or non-`INVALID` unsettled calls
-        (`CANCELLED`, `CANCELED`, `ERROR`, cancel prose, structured cancel,
-        missing response, truncated tool_calls, or `async_question`).
-        resident-fact: ask-question: 无后续已结算重试的 INVALID、同步并行
-        [INVALID, DONE]、先结算后 INVALID/CANCELLED/开着选单、以及所有非 INVALID
-        未结算提问（含异步提问）均不可被后续已结算同步提问抵消，必须继续阻断。
+        schema-valid `INVALID` responses lacking `"invalid arguments:"`
+        provenance, unretried `INVALID` calls, same-step parallel calls, later
+        failures after a settled answer, open pickers, or non-`INVALID`
+        unsettled calls (`CANCELLED`, `CANCELED`, `ERROR`, cancel prose,
+        structured cancel, missing response, truncated tool_calls, or
+        `async_question`).
+        resident-fact: ask-question: 无 "invalid arguments:" 证据的合法参数 INVALID、
+        无后续已结算重试的 INVALID、同步骤并行 [INVALID, DONE]、先结算后
+        INVALID/CANCELLED/开着选单、以及所有非 INVALID 未结算提问（含异步提问）
+        均不可被后续已结算同步提问抵消，必须继续阻断。
         """
         ask_valid = {"name": "ask_question", **ask_args(1)}
-        ask_schema_rejected = {
+        ask_missing_question = {
             "name": "ask_question",
             "args": {"questions": [{"options": ["A", "B"]}]},
         }
@@ -4622,6 +4658,23 @@ class EngineTest(unittest.TestCase):
             "type": "TOOL_RESPONSE",
             "status": "INVALID",
             "content": "missing required property: question",
+        }
+        invalid_without_provenance_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "content": "tool execution rejected",
+        }
+        invalid_non_arg_error_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "error": "transport aborted",
+            "content": "",
+        }
+        invalid_args_error_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "error": "invalid arguments:\n- at '/questions/0': missing property 'options'",
+            "content": "",
         }
         settled_resp = {
             "type": "TOOL_RESPONSE",
@@ -4639,18 +4692,67 @@ class EngineTest(unittest.TestCase):
         }
         cases = (
             (
-                "invalid-schema-no-retry",
+                "schema-valid-invalid-without-provenance-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    invalid_without_provenance_resp,
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "schema-valid-invalid-non-arg-error-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    invalid_non_arg_error_resp,
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "schema-valid-invalid-with-provenance-no-retry",
                 [
                     {"type": "USER_INPUT", "content": "选哪个方案"},
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "请确认。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_valid],
+                    },
+                    invalid_args_error_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "missing-question-invalid-no-retry",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认。",
+                        "tool_calls": [ask_missing_question],
                     },
                     invalid_resp,
                     final_reply,
                 ],
-                "status_not_done",
+                "invalid_question_args",
                 False,
             ),
             (
@@ -4675,9 +4777,9 @@ class EngineTest(unittest.TestCase):
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "并行提问。",
-                        "tool_calls": [ask_schema_rejected, ask_valid],
+                        "tool_calls": [ask_valid, ask_valid],
                     },
-                    invalid_resp,
+                    invalid_args_error_resp,
                     settled_resp,
                     final_reply,
                 ],
@@ -4709,9 +4811,9 @@ class EngineTest(unittest.TestCase):
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "补充提问。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_valid],
                     },
-                    invalid_resp,
+                    invalid_args_error_resp,
                     final_reply,
                 ],
                 "status_not_done",
@@ -4747,9 +4849,9 @@ class EngineTest(unittest.TestCase):
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "第 1 次无效提问。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_valid],
                     },
-                    invalid_resp,
+                    invalid_args_error_resp,
                     settled_step,
                     settled_resp,
                     {
@@ -4770,7 +4872,7 @@ class EngineTest(unittest.TestCase):
                     {
                         "type": "PLANNER_RESPONSE",
                         "content": "第 1 次无效提问。",
-                        "tool_calls": [ask_schema_rejected],
+                        "tool_calls": [ask_missing_question],
                     },
                     invalid_resp,
                     settled_step,
@@ -4938,7 +5040,7 @@ class EngineTest(unittest.TestCase):
                         "content": "异步提问。",
                         "tool_calls": [async_call],
                     },
-                    invalid_resp,
+                    invalid_args_error_resp,
                     settled_step,
                     settled_resp,
                     final_reply,

@@ -2238,7 +2238,12 @@ def _expected_question_count(
     if (
         not isinstance(raw_questions, list)
         or not raw_questions
-        or not all(isinstance(item, dict) for item in raw_questions)
+        or not all(
+            isinstance(item, dict)
+            and isinstance(item.get("question"), str)
+            and bool(item["question"].strip())
+            for item in raw_questions
+        )
     ):
         return None, "invalid_question_args"
     return len(raw_questions), ""
@@ -2374,13 +2379,26 @@ def _question_decision_unsettled_reason(
 
 
 def _is_pre_dispatch_invalid_sync_question(
-    call: dict[str, Any], response: Any
+    call: dict[str, Any], response: Any, reason: str
 ) -> bool:
-    """Return True when a synchronous question call was rejected before dispatch."""
-    return (
-        call.get("name") in SYNC_ASK_QUESTION_TOOLS
-        and isinstance(response, dict)
-        and str(response.get("status") or "").upper() == "INVALID"
+    """Return True only when an `INVALID` synchronous question has pre-dispatch provenance.
+
+    Explicit provenance requires either structural argument rejection
+    (`reason == "invalid_question_args"`) or a host argument-validation error
+    string starting with `"invalid arguments:"`. Schema-valid `INVALID`
+    responses without that provenance stay blocking.
+    """
+    if (
+        call.get("name") not in SYNC_ASK_QUESTION_TOOLS
+        or not isinstance(response, dict)
+        or str(response.get("status") or "").upper() != "INVALID"
+    ):
+        return False
+    if reason == "invalid_question_args":
+        return True
+    error = response.get("error")
+    return isinstance(error, str) and error.strip().lower().startswith(
+        "invalid arguments:"
     )
 
 
@@ -2393,8 +2411,12 @@ def _inspect_turn_questions(
     - `unsettled_reason` is the first deterministic reason any active question
       call in the turn lacks a positive, complete answer receipt (blocking Turn
       Pilot suggestions and auto-submit). A pre-dispatch `INVALID` synchronous
-      question call is superseded only when a strictly later `PLANNER_RESPONSE`
-      step in the same turn settles a synchronous question call.
+      question call with explicit invalid-argument provenance
+      (`invalid_question_args` or host `error` starting with
+      `"invalid arguments:"`) is superseded only when a strictly later
+      `PLANNER_RESPONSE` step in the same turn settles a synchronous question
+      call; schema-valid `INVALID` responses without that provenance remain
+      blocking.
     - `picker_open` is True only when a synchronous question call on the final
       `PLANNER_RESPONSE` step still lacks a terminal tool response (indicating
       an interactive picker may still own the terminal input).
@@ -2436,7 +2458,9 @@ def _inspect_turn_questions(
                     (
                         index,
                         reason,
-                        _is_pre_dispatch_invalid_sync_question(call, response),
+                        _is_pre_dispatch_invalid_sync_question(
+                            call, response, reason
+                        ),
                     )
                 )
     unsettled_reason = next(
@@ -2485,8 +2509,11 @@ def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | Non
     exactly the declared question count settles the call — numbered `A1:`
     lines for `ask_question`, or a structured `answers` object for
     `AskUserQuestion` / `request_user_input`. A pre-dispatch `INVALID`
-    synchronous question call is superseded only when a strictly later
-    `PLANNER_RESPONSE` step in the same turn settles a synchronous question.
+    synchronous question call with explicit invalid-argument provenance
+    (`invalid_question_args` or host `error` starting with
+    `"invalid arguments:"`) is superseded only when a strictly later
+    `PLANNER_RESPONSE` step in the same turn settles a synchronous question;
+    schema-valid `INVALID` responses without that provenance remain blocking.
     An async question is never settled by its enqueue receipt — it waits for
     the next user turn.
     """
