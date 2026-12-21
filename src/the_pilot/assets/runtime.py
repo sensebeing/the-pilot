@@ -2373,15 +2373,28 @@ def _question_decision_unsettled_reason(
     return None
 
 
+def _is_pre_dispatch_invalid_sync_question(
+    call: dict[str, Any], response: Any
+) -> bool:
+    """Return True when a synchronous question call was rejected before dispatch."""
+    return (
+        call.get("name") in SYNC_ASK_QUESTION_TOOLS
+        and isinstance(response, dict)
+        and str(response.get("status") or "").upper() == "INVALID"
+    )
+
+
 def _inspect_turn_questions(
     turn_steps: list[dict[str, Any]],
 ) -> tuple[str | None, bool]:
     """Classify a turn's question decision state and physical picker state.
 
     Returns `(unsettled_reason, picker_open)` in a single pass:
-    - `unsettled_reason` is the first deterministic reason any question call in
-      the turn lacks a positive, complete answer receipt (blocking Turn Pilot
-      suggestions and auto-submit).
+    - `unsettled_reason` is the first deterministic reason any active question
+      call in the turn lacks a positive, complete answer receipt (blocking Turn
+      Pilot suggestions and auto-submit). A pre-dispatch `INVALID` synchronous
+      question call is superseded only when a strictly later `PLANNER_RESPONSE`
+      step in the same turn settles a synchronous question call.
     - `picker_open` is True only when a synchronous question call on the final
       `PLANNER_RESPONSE` step still lacks a terminal tool response (indicating
       an interactive picker may still own the terminal input).
@@ -2390,8 +2403,9 @@ def _inspect_turn_questions(
     for index, step in enumerate(turn_steps):
         if step.get("type") == "PLANNER_RESPONSE":
             last_planner_index = index
-    first_reason: str | None = None
     picker_open = False
+    last_settled_sync_index = -1
+    unsettled: list[tuple[int, str, bool]] = []
     for index, step in enumerate(turn_steps):
         if step.get("type") != "PLANNER_RESPONSE":
             continue
@@ -2414,11 +2428,26 @@ def _inspect_turn_questions(
                 and _sync_question_picker_open(response)
             ):
                 picker_open = True
-            if first_reason is None:
-                first_reason = _question_decision_unsettled_reason(
-                    step, call, response
+            reason = _question_decision_unsettled_reason(step, call, response)
+            if reason is None:
+                last_settled_sync_index = index
+            else:
+                unsettled.append(
+                    (
+                        index,
+                        reason,
+                        _is_pre_dispatch_invalid_sync_question(call, response),
+                    )
                 )
-    return first_reason, picker_open
+    unsettled_reason = next(
+        (
+            reason
+            for index, reason, pre_dispatch_invalid in unsettled
+            if not (pre_dispatch_invalid and index < last_settled_sync_index)
+        ),
+        None,
+    )
+    return unsettled_reason, picker_open
 
 
 def _async_question_waited_in_turn(turn_steps: list[dict[str, Any]]) -> bool:
@@ -2455,8 +2484,11 @@ def ask_question_unsettled_reason(turn_steps: list[dict[str, Any]]) -> str | Non
     the same turn once the user answers. Only a `DONE` owner receipt answering
     exactly the declared question count settles the call — numbered `A1:`
     lines for `ask_question`, or a structured `answers` object for
-    `AskUserQuestion` / `request_user_input`. An async question is never
-    settled by its enqueue receipt — it waits for the next user turn.
+    `AskUserQuestion` / `request_user_input`. A pre-dispatch `INVALID`
+    synchronous question call is superseded only when a strictly later
+    `PLANNER_RESPONSE` step in the same turn settles a synchronous question.
+    An async question is never settled by its enqueue receipt — it waits for
+    the next user turn.
     """
     return _inspect_turn_questions(turn_steps)[0]
 

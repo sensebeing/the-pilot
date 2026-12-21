@@ -4479,6 +4479,511 @@ class EngineTest(unittest.TestCase):
                     log,
                 )
 
+    def test_pre_dispatch_invalid_sync_question_superseded_by_later_settled_retry(
+        self,
+    ) -> None:
+        """Pre-dispatch INVALID synchronous question calls do not block once retried and settled.
+
+        Failure means a malformed synchronous question rejected before dispatch
+        (`status == "INVALID"`) permanently suppresses Turn Pilot suggestions
+        and auto-submit even after a strictly later planner step retries the
+        question and receives a settled `DONE` answer receipt.
+        resident-fact: ask-question: 同回合中预检拒绝（status=INVALID，含 schema
+        拒绝与空参）的同步提问在被严格更晚 PLANNER_RESPONSE 中已正向结算的同步提问
+        取代后，不再阻断建议与自动续推。
+        """
+        ask_valid = {"name": "ask_question", **ask_args(1)}
+        ask_schema_rejected = {
+            "name": "ask_question",
+            "args": {"questions": [{"options": ["A", "B"]}]},
+        }
+        ask_empty_args = {"name": "ask_question", "args": {}}
+        invalid_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "content": "missing required property: question",
+        }
+        settled_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "DONE",
+            "content": ANSWER_HEADER + "A1: 选方案 A",
+        }
+        final_reply = {
+            "type": "PLANNER_RESPONSE",
+            "content": suggestion("按方案 A 推进", alt="先补回归测试", gate="auto"),
+        }
+        cases = (
+            (
+                "schema-rejected-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认方案。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "重新发起确认。",
+                        "tool_calls": [ask_valid],
+                    },
+                    settled_resp,
+                    final_reply,
+                ],
+            ),
+            (
+                "empty-args-invalid-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认方案。",
+                        "tool_calls": [ask_empty_args],
+                    },
+                    invalid_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "重新发起确认。",
+                        "tool_calls": [ask_valid],
+                    },
+                    settled_resp,
+                    final_reply,
+                ],
+            ),
+            (
+                "multiple-invalid-retries-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次尝试。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 2 次尝试。",
+                        "tool_calls": [ask_empty_args],
+                    },
+                    invalid_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 3 次重试。",
+                        "tool_calls": [ask_valid],
+                    },
+                    settled_resp,
+                    final_reply,
+                ],
+            ),
+        )
+        for label, steps in cases:
+            with self.subTest(case=label):
+                session = f"c-invalid-retry-ok-{label}"
+                before = len(send_calls(self.root))
+                result = self.stop(session, "", steps=steps)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sends = send_calls(self.root)[before:]
+                self.assertEqual(len(sends), 1)
+                self.assertIn("--enter", sends[0])
+                self.assertEqual(text_argument(sends[0]), "按方案 A 推进")
+                state = read_state(self.state, session)
+                self.assertEqual(
+                    [item["index"] for item in state["candidates"]], [1, 2]
+                )
+                self.assertEqual(state["gate_action"], "auto")
+                log = (self.state / "pilot.log").read_text(encoding="utf-8")
+                self.assertNotIn(
+                    f'"event": "stop_waiting_ask_question", "cid": "{session}"',
+                    log,
+                )
+
+    def test_invalid_retry_safety_boundaries_still_block(self) -> None:
+        """Unsuperseded INVALID and all non-INVALID unsettled calls continue to block.
+
+        Failure means the pre-dispatch `INVALID` retry carve-out leaks into
+        unretried `INVALID` calls, same-step parallel calls, later failures
+        after a settled answer, open pickers, or non-`INVALID` unsettled calls
+        (`CANCELLED`, `CANCELED`, `ERROR`, cancel prose, structured cancel,
+        missing response, truncated tool_calls, or `async_question`).
+        resident-fact: ask-question: 无后续已结算重试的 INVALID、同步并行
+        [INVALID, DONE]、先结算后 INVALID/CANCELLED/开着选单、以及所有非 INVALID
+        未结算提问（含异步提问）均不可被后续已结算同步提问抵消，必须继续阻断。
+        """
+        ask_valid = {"name": "ask_question", **ask_args(1)}
+        ask_schema_rejected = {
+            "name": "ask_question",
+            "args": {"questions": [{"options": ["A", "B"]}]},
+        }
+        ask_empty_args = {"name": "ask_question", "args": {}}
+        structured = {"name": "AskUserQuestion", **ask_args(1)}
+        async_call = {"name": "request_user_input_async", **ask_args(1)}
+        invalid_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "INVALID",
+            "content": "missing required property: question",
+        }
+        settled_resp = {
+            "type": "TOOL_RESPONSE",
+            "status": "DONE",
+            "content": ANSWER_HEADER + "A1: 选方案 A",
+        }
+        settled_step = {
+            "type": "PLANNER_RESPONSE",
+            "content": "再次确认。",
+            "tool_calls": [ask_valid],
+        }
+        final_reply = {
+            "type": "PLANNER_RESPONSE",
+            "content": suggestion("按方案 A 推进", gate="auto"),
+        }
+        cases = (
+            (
+                "invalid-schema-no-retry",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "invalid-empty-args-no-retry",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "请确认。",
+                        "tool_calls": [ask_empty_args],
+                    },
+                    invalid_resp,
+                    final_reply,
+                ],
+                "invalid_question_args",
+                False,
+            ),
+            (
+                "parallel-invalid-then-done-same-step",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "并行提问。",
+                        "tool_calls": [ask_schema_rejected, ask_valid],
+                    },
+                    invalid_resp,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "parallel-done-then-invalid-same-step",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "并行提问。",
+                        "tool_calls": [ask_valid, ask_empty_args],
+                    },
+                    settled_resp,
+                    invalid_resp,
+                    final_reply,
+                ],
+                "invalid_question_args",
+                False,
+            ),
+            (
+                "settled-then-later-invalid",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    settled_step,
+                    settled_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "补充提问。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "invalid-settled-then-cancelled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次无效提问。",
+                        "tool_calls": [ask_empty_args],
+                    },
+                    invalid_resp,
+                    settled_step,
+                    settled_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "追问确认。",
+                        "tool_calls": [ask_valid],
+                    },
+                    {"type": "TOOL_RESPONSE", "status": "CANCELLED", "content": ""},
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "invalid-settled-then-later-invalid",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次无效提问。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    settled_step,
+                    settled_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 3 次空参无效提问。",
+                        "tool_calls": [ask_empty_args],
+                    },
+                    invalid_resp,
+                    final_reply,
+                ],
+                "invalid_question_args",
+                False,
+            ),
+            (
+                "invalid-settled-then-open-picker",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次无效提问。",
+                        "tool_calls": [ask_schema_rejected],
+                    },
+                    invalid_resp,
+                    settled_step,
+                    settled_resp,
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "追问确认。",
+                        "tool_calls": [ask_valid],
+                    },
+                ],
+                "missing_response",
+                True,
+            ),
+            (
+                "cancelled-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    {"type": "TOOL_RESPONSE", "status": "CANCELLED", "content": ""},
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "canceled-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    {"type": "TOOL_RESPONSE", "status": "CANCELED", "content": ""},
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "error-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    {"type": "TOOL_RESPONSE", "status": "ERROR", "content": "aborted"},
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "status_not_done",
+                False,
+            ),
+            (
+                "done-cancel-prose-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "status": "DONE",
+                        "content": ANSWER_HEADER + "用户取消了提问",
+                    },
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "invalid_answer_receipt",
+                False,
+            ),
+            (
+                "structured-cancelled-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [structured],
+                    },
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "status": "DONE",
+                        "content": ANSWER_HEADER
+                        + '{"cancelled": true, "answers": {"q1": "选方案 A"}}',
+                    },
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "invalid_answer_receipt",
+                False,
+            ),
+            (
+                "missing-response-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                    },
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "missing_response",
+                False,
+            ),
+            (
+                "tool-calls-truncated-done-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "第 1 次提问。",
+                        "tool_calls": [ask_valid],
+                        "truncated_fields": ["tool_calls"],
+                    },
+                    settled_resp,
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "tool_calls_truncated",
+                False,
+            ),
+            (
+                "async-question-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "异步提问。",
+                        "tool_calls": [async_call],
+                    },
+                    settled_resp,
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "async_question",
+                False,
+            ),
+            (
+                "async-question-invalid-then-settled",
+                [
+                    {"type": "USER_INPUT", "content": "选哪个方案"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "异步提问。",
+                        "tool_calls": [async_call],
+                    },
+                    invalid_resp,
+                    settled_step,
+                    settled_resp,
+                    final_reply,
+                ],
+                "async_question",
+                False,
+            ),
+        )
+        for label, steps, expected_reason, expected_picker_open in cases:
+            with self.subTest(case=label):
+                session = f"c-invalid-retry-block-{label}"
+                target = self.root / f"osc-{session}.log"
+                before = len(send_calls(self.root))
+                result = self.stop(
+                    session,
+                    "",
+                    steps=steps,
+                    extra_env={"THE_PILOT_OSC_TARGET": str(target)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(send_calls(self.root)), before)
+                self.assertEqual(read_state(self.state, session)["candidates"], [])
+                expected_osc = (
+                    runtime.OSC_7501_WAITING_QUESTION
+                    if expected_picker_open
+                    else runtime.OSC_7501_DONE
+                )
+                self.assertEqual(target.read_text(encoding="utf-8"), expected_osc)
+                events = [
+                    json.loads(line)
+                    for line in (self.state / "pilot.log")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                matched = [
+                    item
+                    for item in events
+                    if item.get("event") == "stop_waiting_ask_question"
+                    and item.get("cid") == session
+                ]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["reason"], expected_reason)
+                self.assertIs(matched[0]["picker_open"], expected_picker_open)
+
     def test_single_candidate_tag_may_omit_the_alternative(self) -> None:
         # Failure means the documented single-candidate tag shape is rejected
         # instead of pre-filling the structured primary.
