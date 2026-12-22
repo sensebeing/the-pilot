@@ -27,7 +27,13 @@ delivery and preset fields are tolerated by the workspace reader.
 ### Architecture workflow
 
 `defaults.py` defines the universal pipeline contracts and scene templates.
-Planning derives the post-change minimal domain model from the business goal,
+Planning begins with a first-principles pre-gate: read the affected domain's
+product/business goals, non-goals, and architecture simplicity truth first
+(stating explicitly when absent), challenge the requirement form and legacy
+paradigm (evaluating stopgap vs paradigm replacement on repeated same-cause
+fixes), check advancing model capability and native platform capabilities, and
+verify physical runtime prerequisites before drafting. It then derives the
+post-change minimal domain model from the business goal,
 including a single owner, authoritative entities and their relationships, one
 state machine per lifecycle, target control loops and lanes, atomic writes, and
 direct read projections. Before finalizing table mergers, retirements, or
@@ -38,7 +44,12 @@ belongs in the authoritative entity's lifecycle or read projection. A
 simplification or repair removes redundant tables, split state machines, and
 cross-table side effects at their source. Moving a child table wholesale into
 prefixed parent columns and a secondary status column or trimming only
-peripheral tables leaves the core complexity intact.
+peripheral tables leaves the core complexity intact. Plan review stays in the
+Coordinator session and falsifies proposed entities, state machines, adapters,
+and configuration before freezing the blueprint and volume budget. When
+stopgap-vs-paradigm trade-offs, obsolete paradigms, or artificial constraints
+surface—even via bug, feedback, or alert triage—escalate to B-class via the
+host question tool before freezing the plan.
 
 `compiler.py` renders the built-in scenes and Orca handoff instructions for
 installation. Delivery and closeout use the configured strategy and follow the
@@ -56,15 +67,21 @@ formatting as substitutes for structural convergence. Tests tied to obsolete
 process tables must move to domain entrypoints and authoritative entity state.
 
 On `worker_done`, the Coordinator reviews the diff and the resulting module.
-The `architecture-re-review` scene requires rereading Anchor 0 (the initial
-review, original requirements, or design), inventorying the current schema,
-state machines, subpackage responsibilities, triggers, and read/write paths,
-then checking each against the business goal from first principles. Compare
-the implementation and budget changes against the approved blueprint, Anchor 0
-and the `main` baseline to catch unauthorized changes. Reject table-count
-reductions that widen parent tables or add secondary status columns while AST
-statements, state enums, control loops, and lanes fail to shrink. Send
-structural gaps back for rework before delivery.
+The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
+reread both Anchor 0 (the initial review, original requirements, or design) and
+the product/business goals, non-goals, and architecture simplicity truth;
+inventory the current schema, state machines, subpackage responsibilities,
+triggers, and read/write paths; then check each against the business goal from
+first principles. Both Coordinator review and independent review (prioritized
+by `review_agents`) audit paradigm fit and deletable complexity before local
+details. Compare the implementation and budget changes against the approved
+blueprint, Anchor 0 and the `main` baseline to catch unauthorized changes.
+Reject table-count reductions that widen parent tables or add secondary status
+columns while AST statements, state enums, control loops, and lanes fail to
+shrink, as well as code or adapter bloat exceeding the blueprint budget or the
+core substrate wrapped, consumer-side duplicated legacy protocol shims or
+projections, and uncontracted speculative columns, enums, or state machines.
+Send structural gaps back for rework before delivery.
 
 Before merging or rolling out migrations that backfill data, tighten
 constraints, or drop tables or columns, run a read-only check for orphan rows,

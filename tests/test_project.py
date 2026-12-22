@@ -488,9 +488,13 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(installed["incomplete_scene_contracts"], [])
         self.assertEqual(installed["redundant_guardrails"], [])
         contracts = assessment["stage_contracts"]
+        self.assertIn("第一性原理", contracts["plan-and-orchestrate"]["deliverable"])
         self.assertIn("只读核对实际 Schema", contracts["plan-and-orchestrate"]["quality_bar"])
         self.assertIn("冻结审定蓝图与预算", contracts["plan-and-orchestrate"]["simplicity_rule"])
+        self.assertIn("双锚点重读", contracts["architecture-re-review"]["deliverable"])
         self.assertIn("搬列合表", contracts["architecture-re-review"]["simplicity_rule"])
+        self.assertIn("适配层超过核心底座", contracts["architecture-re-review"]["simplicity_rule"])
+        self.assertIn("无合同预支列/枚举/状态机", contracts["architecture-re-review"]["simplicity_rule"])
         self.assertIn("孤儿行、延迟外键、历史枚举/版本值", contracts["deliver-and-verify"]["quality_bar"])
 
     def test_conflicting_override_templates_fail_closed(self):
