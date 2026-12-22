@@ -208,7 +208,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 编排前读 `orca skills get orchestration` 及按需 references。
 
 1. **职责分离**：
-   - **Tier-1 主会话（Coordinator，无 Orca Task ID / Dispatch ID preamble）**：{tier1_clause}{HARNESS_ORCHESTRATION_SENTENCE}。排障查同链路历史与端到端拓扑，禁叠黑白名单、局部重试或特判。
+   - **Tier-1 主会话（Coordinator，无 Orca Task ID / Dispatch ID preamble）**：{tier1_clause}{HARNESS_ORCHESTRATION_SENTENCE}。
    - **Tier-2 子会话（Dispatched Worker，有 live Task ID / Dispatch ID preamble）**：除极简单改动，实施交 Orca worker。独立分支完成修改、定向测试与秒级本地静态门禁后报 `worker_done`，待主会话零基复审；通过后由 worker 执行模型级 `guard review`、仓库原子合入流程与长构建/部署/探测等待，再 `worker_done` 唤醒。禁止嵌套派工。
 2. **Orca 编排（执行器优先级：{priority}）**：禁用 `invoke_subagent` 和无监督裸终端。先 `orca status --json`，再 `orca orchestration run-create --objective "<目标>" --json` 绑定 Run。{executor}。Task spec 自包含 Target/Contracts/Files/Boundaries/Ownership/Acceptance、业务目标、Anchor 0、最简模型，载明「未经主会话 Review 不得合入或推送 `main`」。
 3. **工作区层级与回调**：
@@ -220,7 +220,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 4. **交互与验收**：
    - `worker-start`、`reply` 或 `send` 后即以 `scene=NONE` 结束回合，等待 Orca 原生唤醒（严禁后台挂 `--wait` 查信、`manage_task` 轮询或 `shell sleep`）；唤醒后执行 `orca orchestration check --environment local --json`（消费即自动标记已处理），用 `reply --id <msg_id>` 或 `send` 裁决指导：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`，与最终只读核查同轮写入，不单独起草。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
-   - `worker_done` 后主会话亲审：对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，按 `architecture-re-review` 重读起点、盘点现状、零基对账；先核产品目标/非目标、实际体量与过渡适配层未超预算或复制旧协议模拟，再核门禁（唯一真源、无循环依赖/内联导入/行内抑制、职责、测试）。代码落地后的独立架构审查优先级：**`{review_priority}`**，同标准先审范式与可删减面（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
+   - `worker_done` 后主会话须对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，并按 `architecture-re-review` 完成重读起点、盘点现状、零基对账（含体量与门禁核查）；代码落地后的独立架构审查优先级为 **`{review_priority}`**，同样先审范式与可删减面（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
    - 未达标整改或审查通过通知合入并推送 `main`，均使用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json` 派回（续跑用 `--terminal <handle>` 省略 `--worktree`）。结算后 `worker-release`，确认 `worker-list --terminal-state reclaimable` 无遗留后清理子工作区及已合入分支。"""
 
 
@@ -353,6 +353,7 @@ _CODEX_ASYNC_WAIT_SOURCE = "，异步`提问未答`输出 `scene=NONE`；"
 _CODEX_ASYNC_WAIT_TARGET = (
     "，异步`提问未答`须先按下方 Codex 选单保活规则等待，超时未答再输出 `scene=NONE`；"
 )
+_CUSTOM_GUARDRAILS_HEADING = "## 自定义质量底线"
 _CODEX_SCENES_SOURCE_LINE = "场景真源 `scenes/*.md`；改动后 `pilot sync`。"
 _CODEX_ASYNC_PICKER_RULE = (
     "- **Codex 异步选单保活**：调用 `request_user_input_async` 发起必答澄清后，"
@@ -371,11 +372,22 @@ def _adapt_codex_profile_block(block: str) -> str:
         _CODEX_ASYNC_PICKER_RULE not in adapted
         and _CODEX_SCENES_SOURCE_LINE in adapted
     ):
-        adapted = adapted.replace(
-            _CODEX_SCENES_SOURCE_LINE,
-            f"{_CODEX_ASYNC_PICKER_RULE}\n\n{_CODEX_SCENES_SOURCE_LINE}",
-            1,
+        scenes_pos = adapted.find(_CODEX_SCENES_SOURCE_LINE)
+        guardrails_pos = adapted.rfind(
+            f"\n\n{_CUSTOM_GUARDRAILS_HEADING}\n", 0, scenes_pos
         )
+        if guardrails_pos != -1:
+            adapted = (
+                adapted[:guardrails_pos]
+                + f"\n\n{_CODEX_ASYNC_PICKER_RULE}"
+                + adapted[guardrails_pos:]
+            )
+        else:
+            adapted = adapted.replace(
+                _CODEX_SCENES_SOURCE_LINE,
+                f"{_CODEX_ASYNC_PICKER_RULE}\n\n{_CODEX_SCENES_SOURCE_LINE}",
+                1,
+            )
     return adapted
 
 
@@ -494,21 +506,31 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
             "本机未启用场景；回合结束只输出 `<!-- pilot: scene=NONE -->`，"
             "不做自动预填。"
         )
+    guardrails = (
+        _custom_guardrails(profile["scenes"]["guardrails"])
+        if scene_count
+        else ""
+    )
+    closing = (
+        f"{guardrails}\n\n{_CODEX_SCENES_SOURCE_LINE}"
+        if guardrails
+        else _CODEX_SCENES_SOURCE_LINE
+    )
     return f"""## 个人研发状态机与 Turn Pilot 规范（Agent 单一语义 Owner 三步判断模型）
 
 仅对**主会话（无 Orca Task/Dispatch ID preamble）**生效，子会话忽略。模式真源 `profile.json`（`,mode status|gate|confirm|off`，`gate` 上限 {max_turns} 轮）；**主会话裁决意图、场景与 `gate=auto|pause`**：
 
 1. **第一步：任务性质二分类**：
-   - **前置铁律**：先读产品/业务目标与架构规则真源，并查同链路近 7~14 天修复史与端到端拓扑，定位唯一 owner 与最简根治；禁叠黑白名单/局部重试/补丁；同链路反复同因修补（≥2 次）或疑旧范式失效按 B 类评估范式替换/净删减。
+   - **前置铁律**：先读产品/业务目标与架构规则真源，查同链路近 7~14 天修复史与端到端拓扑，定位唯一 owner 与最简根治，不叠黑白名单、局部重试或补丁。若同链路反复同因修补（≥2 次）或旧范式失效，按 B 类评估替换或净删减。
    - **A 类 — 确定性收敛**：行为边界已由设计、契约、工程门禁、事实或明确授权唯一决定，不改变未获授权的安全门禁或跨模块/外部合同边界（含根因修复、冗余清理、回执/并发/超时及质量收敛）。`gate=auto` 按体量推进（轻量局部修复定位后同轮完成方案与自审定稿，重量改动分步完成方案与复审，均不得跳过方案设计或方案复审），不重复提问。
-   - **B 类 — 方案与设计裁决**：0→1 新功能/机制/工作流、未定义产品/交互取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界；故障/反馈/告警入口若前置审视暴露旧范式失效、人造假约束或「最小止血 vs 范式根治」取舍，即升格 B 类。按 AGENTS.md 与最简架构规则主动澄清背景、利弊对比、不变量与推荐理由（禁纯文本停在 `gate=pause` 等催促），最简置首标 `(Recommended)`，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；所有进度均沿用此边界：B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进，prod 发布与未授权真实 E2E 除外。
-   - **简化边界**：历史合同不豁免最简架构；讲清不变量与唯一 owner 替代保护，按 A/B 授权不重复裁决。
+   - **B 类 — 方案与设计裁决**：0→1 新功能/机制/工作流、未定义产品/交互取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界；故障/反馈/告警入口若前置审视暴露旧范式失效、人造假约束或「最小止血 vs 范式根治」取舍，即升格为 B 类。按 AGENTS.md 与最简架构规则主动澄清背景、利弊对比、不变量与推荐理由（不要只停在纯文本 `gate=pause` 等催促），最简方案置首并标注 `(Recommended)`，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；所有进度均沿用此边界：B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进，prod 发布与未授权真实 E2E 除外。
+   - **简化边界**：历史合同不豁免最简架构；讲清不变量与唯一 owner 的替代保护后，按 A/B 授权推进，不重复裁决。
 2. **第二步：场景与 Prompt（真源 `scenes/*.md`）**：{routing}
 3. **第三步：可见建议与唯一隐藏标签**：正文列 `- **,1（主推）**：<主推>`，可选 `,2`/`,3（备选）`。
-   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省 "2"，非法/多标签清空）。`gate=auto` 限 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
-   - `,rr [聚焦]` 单波复审清循环；`,loop [1-5] [目标]`（默认 3，`status`/`off`）多波收敛，标签附 `"loop": "next"|"done"`（等唤醒 `scene=NONE` 留循环；清零/微瑕/末波 `"done"`；有改动有余波 `plan-and-orchestrate`+`"next"`）。
+   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省略 "2"，非法或多标签清空）。`gate=auto` 仅限 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
+   - `,rr [聚焦]` 单波复审并清空循环；`,loop [1-5] [目标]`（默认 3 轮，`status`/`off`）多波收敛，标签附 `"loop": "next"|"done"`（等待唤醒输出 `scene=NONE` 并保留循环；清零、微瑕或末波 `"done"`；有改动且仍有余波用 `plan-and-orchestrate` 并标 `"next"`）。
 
-场景真源 `scenes/*.md`；改动后 `pilot sync`。"""
+{closing}"""
 
 
 def render_scenes_block(scenes: dict[str, str]) -> str:
@@ -721,7 +743,6 @@ def _render_scene_file(name: str, profile: dict[str, Any], *, project: dict[str,
     spec = specs['scene_specs'][name]
     strategy = profile["scenes"]["deliver_strategy"]
     deliver = specs['deliver_content'][strategy]
-    guardrails = profile["scenes"]["guardrails"]
     review_priority = format_agent_order(profile["orchestration"]["review_agents"])
     description = str(spec["description"])
     description = description.replace("{{DELIVER_COMPLETION}}", deliver["completion"])
@@ -736,7 +757,7 @@ def _render_scene_file(name: str, profile: dict[str, Any], *, project: dict[str,
     body = body.replace("{{DELIVER_EXAMPLES}}", deliver["examples"])
     body = body.replace("{{REVIEW_PRIORITY}}", review_priority)
     body = body.replace("{{FEEDBACK_CLOSEOUT_BLOCK}}", "").replace("{{FEEDBACK_REPLY_EXAMPLES}}", "")
-    body = body.replace("{{CUSTOM_GUARDRAILS}}", _custom_guardrails(guardrails))
+    body = body.replace("{{CUSTOM_GUARDRAILS}}", "")
     meta = [
         "---",
         f"name: {name}",
@@ -755,7 +776,7 @@ def _custom_guardrails(guardrails: list[str]) -> str:
     if not guardrails:
         return ""
     lines = "\n".join(f"- {item}" for item in guardrails)
-    return f"\n\n## 自定义质量底线\n\n{lines}"
+    return f"{_CUSTOM_GUARDRAILS_HEADING}\n\n{lines}"
 
 
 def _yaml_string(value: Any) -> str:
