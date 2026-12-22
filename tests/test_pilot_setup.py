@@ -1209,13 +1209,13 @@ class CompilerTest(unittest.TestCase):
         self.assertIn("确保达到最简架构与工程质量要求", str(review_meta["fallback_prompt"]))
 
         for phrase in (
-            "产品目标/非目标",
-            "过渡适配层未超预算或复制旧协议模拟",
+            "architecture-re-review",
             "先审范式与可删减面",
         ):
             self.assertIn(phrase, orch_section)
+        self.assertNotIn("过渡适配层未超预算或复制旧协议模拟", orch_section)
 
-        self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), 18_620)
+        self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), 17_900)
         both_profile = resolve_user_profile(
             self.base,
             preset="recommended",
@@ -1229,9 +1229,15 @@ class CompilerTest(unittest.TestCase):
             },
         )
         both_bundle = profile_compiler.compile_bundle(both_profile)
-        self.assertLess(len(both_bundle.gemini_block.encode("utf-8")), 20_000)
+        self.assertEqual(both_bundle.gemini_block.count("## 自定义质量底线"), 1)
+        self.assertLessEqual(len(both_bundle.gemini_block.encode("utf-8")), 18_700)
         codex_both = profile_compiler.merge_codex_agents_md("", both_bundle.gemini_block)
-        self.assertLess(len(codex_both.encode("utf-8")), 20_000)
+        self.assertEqual(codex_both.count("## 自定义质量底线"), 1)
+        self.assertLessEqual(len(codex_both.encode("utf-8")), 19_400)
+        self.assertLess(
+            codex_both.index("Codex 异步选单保活"),
+            codex_both.index("## 自定义质量底线"),
+        )
 
     def test_compiled_byte_budget_across_presets_and_strategies(self) -> None:
         # Failure means generated instructions exceed the reserved GEMINI.md
