@@ -487,7 +487,7 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
     if scene_count:
         routing = (
             f"按下方 {scene_count} 场景路由（待外部输入/结案用 `scene=NONE`），"
-            "构**一句贴合上下文、不重复已完成动作**的指令。"
+            "构造**一句贴合上下文、不重复已完成动作**的指令。"
         )
     else:
         routing = (
