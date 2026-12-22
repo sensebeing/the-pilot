@@ -1157,6 +1157,82 @@ class CompilerTest(unittest.TestCase):
         self.assertIn("closeout-and-sync", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
         self.assertIn("四项退出清单", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["deliverable"])
 
+    def test_first_principles_pre_gate_and_dual_anchor_review_contracts(self) -> None:
+        # Failure means planning or post-implementation review stopped
+        # enforcing goals/non-goals, repeat-fix B-class escalation,
+        # adapter/volume bloat blocking, project neutrality, or byte budgets.
+        profile = resolve_user_profile(self.base, preset="recommended")
+        bundle = profile_compiler.compile_bundle(profile)
+        pilot_section = profile_compiler.render_pilot_section(profile, 4)
+        orch_section = profile_compiler.render_orchestration_section(profile)
+        plan = bundle.scenes["01-plan-and-orchestrate.md"]
+        review = bundle.scenes["02-architecture-re-review.md"]
+        plan_meta, _ = profile_compiler.split_frontmatter(plan)
+        review_meta, _ = profile_compiler.split_frontmatter(review)
+
+        for marker in ("alter-service", "seabass", "peq."):
+            self.assertNotIn(marker, bundle.gemini_block.lower())
+
+        for phrase in (
+            "产品/业务目标与架构规则真源",
+            "≥2 次",
+            "旧范式失效",
+            "最小止血 vs 范式根治",
+        ):
+            self.assertIn(phrase, pilot_section)
+
+        for phrase in (
+            "第一性原理前置门",
+            "目标/非目标与架构真源",
+            "半年后模型能稳定处理则删",
+            "反向证伪尝试删减新增实体/状态机/适配层/配置",
+            "无实测依据的次级优化",
+            "核对目标/非目标与复发史",
+            "审视需求形态与旧范式",
+            "反向证伪并尝试删减新增复杂度",
+        ):
+            self.assertIn(phrase, plan)
+        self.assertIn("第一性原理", str(plan_meta["fallback_prompt"]))
+        self.assertIn("确保达到设计目标、最简架构设计要求、工程质量要求", str(plan_meta["fallback_prompt"]))
+
+        for phrase in (
+            "产品目标/非目标及架构简化真源",
+            "代码/过渡适配层超预算",
+            "适配层超过核心底座",
+            "复制旧协议模拟/重复投影",
+            "无合同预支列/枚举/状态机",
+            "先审范式/可删减面再审细节",
+            "双锚点（目标/非目标+Anchor 0）",
+        ):
+            self.assertIn(phrase, review)
+        self.assertIn("双锚点", str(review_meta["fallback_prompt"]))
+        self.assertIn("确保达到最简架构与工程质量要求", str(review_meta["fallback_prompt"]))
+
+        for phrase in (
+            "产品目标/非目标",
+            "过渡适配层未超预算或复制旧协议模拟",
+            "先审范式与可删减面",
+        ):
+            self.assertIn(phrase, orch_section)
+
+        self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), 18_620)
+        both_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={
+                "orchestration": {"coordinator_agent": "both"},
+                "scenes": {
+                    "guardrails": [
+                        "若当前仓库在 CLAUDE.md / AGENTS.md 声明了前端设计审查或 UI E2E 门禁，则触及前端改动时须在方案收敛、实施复审与交付验证阶段按仓库契约一并闭环"
+                    ]
+                },
+            },
+        )
+        both_bundle = profile_compiler.compile_bundle(both_profile)
+        self.assertLess(len(both_bundle.gemini_block.encode("utf-8")), 20_000)
+        codex_both = profile_compiler.merge_codex_agents_md("", both_bundle.gemini_block)
+        self.assertLess(len(codex_both.encode("utf-8")), 20_000)
+
     def test_compiled_byte_budget_across_presets_and_strategies(self) -> None:
         # Failure means generated instructions exceed the reserved GEMINI.md
         # budget once two guardrails and optional feedback guidance are present.
@@ -9443,6 +9519,9 @@ class LoopAndReReviewTest(unittest.TestCase):
         bare = self.injection(self.pre(cid, ",rr"))
         self.assertIn("单波次主题复审", bare)
         self.assertIn("Anchor 0", bare)
+        self.assertIn("目标/非目标真源", bare)
+        self.assertIn("先审范式与可删减面", bare)
+        self.assertIn("过渡适配层膨胀", bare)
         self.assertNotIn("补充聚焦", bare)
         self.assertNotIn("loop", read_state(self.state, cid))
 

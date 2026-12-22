@@ -220,7 +220,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 4. **交互与验收**：
    - `worker-start`、`reply` 或 `send` 后即以 `scene=NONE` 结束回合，等待 Orca 原生唤醒（严禁后台挂 `--wait` 查信、`manage_task` 轮询或 `shell sleep`）；唤醒后执行 `orca orchestration check --environment local --json`（消费即自动标记已处理），用 `reply --id <msg_id>` 或 `send` 裁决指导：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`，与最终只读核查同轮写入，不单独起草。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
-   - `worker_done` 后主会话亲审：对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌。按 `architecture-re-review` 重读起点、盘点现状、零基对账，并核对仓库工程门禁与架构规则（唯一真源、无循环依赖/内联导入/行内抑制、职责、测试）。代码落地后的独立架构审查优先级：**`{review_priority}`**（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
+   - `worker_done` 后主会话亲审：对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，按 `architecture-re-review` 重读起点、盘点现状、零基对账；先核产品目标/非目标、实际体量与过渡适配层未超预算或复制旧协议模拟，再核门禁（唯一真源、无循环依赖/内联导入/行内抑制、职责、测试）。代码落地后的独立架构审查优先级：**`{review_priority}`**，同标准先审范式与可删减面（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
    - 未达标整改或审查通过通知合入并推送 `main`，均使用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json` 派回（续跑用 `--terminal <handle>` 省略 `--worktree`）。结算后 `worker-release`，确认 `worker-list --terminal-state reclaimable` 无遗留后清理子工作区及已合入分支。"""
 
 
@@ -486,9 +486,8 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
     max_turns = profile["pilot"]["max_consecutive_auto_turns"]
     if scene_count:
         routing = (
-            f"按下方 {scene_count} 个场景路由"
-            "（等外部输入或结案输出 `scene=NONE`），构造"
-            "**一句贴合上下文、不重复已完成动作**的下一步指令。"
+            f"按下方 {scene_count} 场景路由（待外部输入/结案用 `scene=NONE`），"
+            "构**一句贴合上下文、不重复已完成动作**的指令。"
         )
     else:
         routing = (
@@ -500,14 +499,14 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
 仅对**主会话（无 Orca Task/Dispatch ID preamble）**生效，子会话忽略。模式真源 `profile.json`（`,mode status|gate|confirm|off`，`gate` 上限 {max_turns} 轮）；**主会话裁决意图、场景与 `gate=auto|pause`**：
 
 1. **第一步：任务性质二分类**：
-   - **前置铁律**：先查同链路近 7~14 天修复史与端到端拓扑，定位唯一 owner 与最简根治；复发禁叠黑白名单、局部重试或补丁。
+   - **前置铁律**：先读产品/业务目标与架构规则真源，并查同链路近 7~14 天修复史与端到端拓扑，定位唯一 owner 与最简根治；禁叠黑白名单/局部重试/补丁；同链路反复同因修补（≥2 次）或疑旧范式失效按 B 类评估范式替换/净删减。
    - **A 类 — 确定性收敛**：行为边界已由设计、契约、工程门禁、事实或明确授权唯一决定，不改变未获授权的安全门禁或跨模块/外部合同边界（含根因修复、冗余清理、回执/并发/超时及质量收敛）。`gate=auto` 按体量推进（轻量局部修复定位后同轮完成方案与自审定稿，重量改动分步完成方案与复审，均不得跳过方案设计或方案复审），不重复提问。
-   - **B 类 — 方案与设计裁决**：0→1 新功能/机制/工作流、未定义产品/交互取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界。按当前仓库 AGENTS.md 与最简架构规则主动澄清：讲清背景、利弊对比、不变量、替代保护与推荐理由（禁纯文本列选项停在 `gate=pause` 等催促），最简方案置首标 `(Recommended)`，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；所有进度均沿用此边界：B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进，prod 发布、未授权真实 E2E 除外。
-   - **简化边界**：历史提交/合同不豁免最简架构；讲清不变量与唯一 owner 替代保护，授权按 A/B 分类不重复裁决。
+   - **B 类 — 方案与设计裁决**：0→1 新功能/机制/工作流、未定义产品/交互取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界；故障/反馈/告警入口若前置审视暴露旧范式失效、人造假约束或「最小止血 vs 范式根治」取舍，即升格 B 类。按 AGENTS.md 与最简架构规则主动澄清背景、利弊对比、不变量与推荐理由（禁纯文本停在 `gate=pause` 等催促），最简置首标 `(Recommended)`，同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；所有进度均沿用此边界：B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进，prod 发布与未授权真实 E2E 除外。
+   - **简化边界**：历史合同不豁免最简架构；讲清不变量与唯一 owner 替代保护，按 A/B 授权不重复裁决。
 2. **第二步：场景与 Prompt（真源 `scenes/*.md`）**：{routing}
-3. **第三步：可见建议与唯一隐藏标签**：正文显示 `- **,1（主推）**：<主推>`，可选 `- **,2（备选）**：<备选>`/`- **,3（备选）**：<备选>`。
-   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省 "2"，非法/多标签/冲突清空建议）。`gate=auto` 仅用于默认 auto 的 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
-   - `,rr [聚焦]` 单波次复审并清循环；`,loop [1-5] [目标]`（默认 3，含 `status`/`off`）有界多波收敛，标签可附 `"loop": "next"|"done"`（等唤醒 `scene=NONE` 保留循环；清零/微瑕/末波 `"scene":"NONE","loop":"done"`；有实质改动收尾且有余波 `plan-and-orchestrate`+`"loop":"next"`，运行时硬限）。
+3. **第三步：可见建议与唯一隐藏标签**：正文列 `- **,1（主推）**：<主推>`，可选 `,2`/`,3（备选）`。
+   - 末尾唯一 JSON 标签是执行真源（`json.loads` 解析）：`<!-- pilot: {{"scene": "<场景>", "gate": "auto|pause", "1": "<主推>", "2": "<备选>"}} -->`（主推非空，无备选省 "2"，非法/多标签清空）。`gate=auto` 限 A 类或已确认 B 类；未确认 B 类标 `gate=pause`。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾（兼容 `scene=NONE`）；暂停时 `,1`/`,2 [补充]` 触发候选。
+   - `,rr [聚焦]` 单波复审清循环；`,loop [1-5] [目标]`（默认 3，`status`/`off`）多波收敛，标签附 `"loop": "next"|"done"`（等唤醒 `scene=NONE` 留循环；清零/微瑕/末波 `"done"`；有改动有余波 `plan-and-orchestrate`+`"next"`）。
 
 场景真源 `scenes/*.md`；改动后 `pilot sync`。"""
 
