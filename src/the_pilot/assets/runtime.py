@@ -77,6 +77,8 @@ LOCAL_SYNC_TIMEOUT_SECONDS = 45
 STOP_EXIT_TIMEOUT_SECONDS = 2.0
 CONFIRM_TIMEOUT_SECONDS = 2.0
 CONFIRM_DEADLINE_SECONDS = 5.0
+CODEX_POST_STOP_SETTLE_SECONDS = 2.0
+POST_STOP_SEND_TIMEOUT_SECONDS = 10.0
 
 WORKER_AGENT_ORDER = ("claude", "codex", "agy")
 WORKER_AGENT_ALIASES = {
@@ -1597,29 +1599,34 @@ def _extract_codex_tool_output(output: Any) -> str:
     return ""
 
 
-def _read_codex_steps(
+def _read_codex_rollout(
     transcript_path: str | None,
-) -> tuple[list[dict[str, Any]], bool, bool]:
+) -> tuple[list[dict[str, Any]], bool, bool, bool, bool]:
     """Project a Codex rollout JSONL file into canonical Turn Pilot steps."""
     if not transcript_path:
-        return [], False, False
+        return [], False, False, False, False
     path = Path(transcript_path)
     if not path.is_file():
         log_event("transcript_missing", path=str(path))
-        return [], False, False
+        return [], False, False, False, False
     nodes: list[dict[str, Any]] = []
     call_nodes: dict[str, dict[str, Any]] = {}
     complete = True
     valid_records = 0
+    has_user_input = False
     turn_aborted = False
+    turn_completed = False
+    next_turn_started = False
     active_turn_id = ""
+    last_user_turn_id = ""
     pending_user_dedup: tuple[str, int, str, str] | None = None
     turn_assistant_texts: set[str] = set()
     last_fallback_node_idx: int | None = None
     last_fallback_text = ""
 
     def emit_user_input(source: str, raw_text: str, record_turn_id: str) -> None:
-        nonlocal turn_aborted, pending_user_dedup, last_fallback_node_idx, last_fallback_text
+        nonlocal has_user_input, last_user_turn_id, turn_aborted, turn_completed, next_turn_started
+        nonlocal pending_user_dedup, last_fallback_node_idx, last_fallback_text
         text = raw_text.strip()
         effective_turn_id = record_turn_id or active_turn_id
         if pending_user_dedup is not None:
@@ -1631,13 +1638,19 @@ def _read_codex_steps(
             ):
                 if effective_turn_id and not nodes[prev_idx]["step"].get("turn_id"):
                     nodes[prev_idx]["step"]["turn_id"] = effective_turn_id
+                if effective_turn_id and not last_user_turn_id:
+                    last_user_turn_id = effective_turn_id
                 pending_user_dedup = None
                 return
         nodes.append(
             {"step": {"type": "USER_INPUT", "content": text, "turn_id": effective_turn_id}}
         )
         pending_user_dedup = (source, len(nodes) - 1, text, effective_turn_id)
+        has_user_input = True
+        last_user_turn_id = effective_turn_id
         turn_aborted = False
+        turn_completed = False
+        next_turn_started = False
         turn_assistant_texts.clear()
         last_fallback_node_idx = None
         last_fallback_text = ""
@@ -1683,9 +1696,23 @@ def _read_codex_steps(
                         active_turn_id = record_turn_id
                     if event_type == "task_started":
                         pending_user_dedup = None
+                        if has_user_input and (
+                            turn_completed
+                            or (record_turn_id and last_user_turn_id and record_turn_id != last_user_turn_id)
+                        ):
+                            next_turn_started = True
+                        turn_completed = False
+                        continue
+                    if event_type == "task_complete":
+                        if not next_turn_started and (
+                            not record_turn_id or not last_user_turn_id or record_turn_id == last_user_turn_id
+                        ):
+                            turn_completed = True
+                        pending_user_dedup = None
                         continue
                     if event_type == "turn_aborted":
                         turn_aborted = True
+                        turn_completed = False
                         pending_user_dedup = None
                         continue
                     if event_type == "user_message":
@@ -1786,7 +1813,7 @@ def _read_codex_steps(
                                 turn_assistant_texts.add(text)
     except OSError as exc:
         log_event("transcript_read_failed", path=str(path), error=str(exc))
-        return [], False, False
+        return [], False, False, False, False
 
     steps: list[dict[str, Any]] = []
     for node in nodes:
@@ -1799,6 +1826,13 @@ def _read_codex_steps(
         complete = False
     if not complete:
         log_event("transcript_incomplete", path=str(path), steps=len(steps))
+    return steps, complete, turn_aborted, turn_completed, next_turn_started
+
+
+def _read_codex_steps(
+    transcript_path: str | None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    steps, complete, turn_aborted, _, _ = _read_codex_rollout(transcript_path)
     return steps, complete, turn_aborted
 
 
@@ -2885,15 +2919,16 @@ def _apply_turn_entry(
             state["consecutive_auto_turns"] = 0
     elif pending_req:
         state.update(last_confirmed_request_id=pending_req, delivery_status="none")
-    elif unconfirmed_req and state.get("delivery_status") == "unknown":
+    elif state.get("delivery_status") == "unknown":
         state["delivery_status"] = "none"
+        details = {"request_id": unconfirmed_req} if unconfirmed_req else {}
         log_event(
             "auto_submitted",
             cid=conversation_id,
             scene=str(state.get("scene") or ""),
-            request_id=unconfirmed_req,
             verified=True,
             late=True,
+            **details,
         )
     if (
         state.get("delivery_status") in {"pending", "unknown"}
@@ -3144,12 +3179,13 @@ def _terminals_for_agent(agent_identity: str) -> list[dict[str, Any]]:
     return _connected_terminals(agent_identity)
 
 
-def resolve_terminal(
+def _resolve_terminal_binding(
     workspace_path: str, explicit_handle: str = "", *, agent_identity: str = "antigravity",
-) -> str:
+    expected_incarnation: str = "",
+) -> tuple[str, str]:
     if not workspace_path:
         log_event("terminal_workspace_missing")
-        return ""
+        return "", ""
     requested = explicit_handle.strip() or os.environ.get("ORCA_TERMINAL_HANDLE", "").strip()
     candidates = [
         item for item in _terminals_for_agent(agent_identity)
@@ -3161,20 +3197,34 @@ def resolve_terminal(
         ]
         if len(matched) != 1:
             log_event("terminal_binding_missing", handle=requested, candidates=len(candidates))
-            return ""
+            return "", ""
         if not same_path(str(matched[0].get("worktreePath") or ""), workspace_path):
             log_event("terminal_binding_workspace_mismatch", handle=requested)
-            return ""
-        return requested
-    matched = [
-        item
-        for item in candidates
-        if same_path(str(item.get("worktreePath") or ""), workspace_path)
-    ]
-    if len(matched) != 1:
-        log_event("terminal_ambiguous", candidates=len(matched), workspace=workspace_path)
-        return ""
-    return str(matched[0].get("handle") or "")
+            return "", ""
+        handle = requested
+    else:
+        matched = [
+            item
+            for item in candidates
+            if same_path(str(item.get("worktreePath") or ""), workspace_path)
+        ]
+        if len(matched) != 1:
+            log_event("terminal_ambiguous", candidates=len(matched), workspace=workspace_path)
+            return "", ""
+        handle = str(matched[0].get("handle") or "")
+    incarnation = str(matched[0].get("incarnationId") or "")
+    if expected_incarnation and incarnation != expected_incarnation:
+        log_event("terminal_incarnation_mismatch", handle=handle, expected=expected_incarnation, actual=incarnation)
+        return "", ""
+    return handle, incarnation
+
+
+def resolve_terminal(
+    workspace_path: str, explicit_handle: str = "", *, agent_identity: str = "antigravity",
+) -> str:
+    return _resolve_terminal_binding(
+        workspace_path, explicit_handle, agent_identity=agent_identity,
+    )[0]
 
 
 def _terminal_incarnation_matches(
@@ -3198,11 +3248,11 @@ def _start_terminal_send(handle: str, text: str, enter: bool) -> subprocess.Pope
 
 
 def _wait_for_terminal_receipt(
-    process: subprocess.Popen[str], handle: str, enter: bool,
+    process: subprocess.Popen[str], handle: str, enter: bool, *, timeout: float = 5.0,
 ) -> tuple[str, dict[str, Any]]:
     with process:
         try:
-            stdout, stderr = process.communicate(timeout=5.0)
+            stdout, stderr = process.communicate(timeout=timeout)
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             process.kill()
             log_event("send_unknown", handle=handle, enter=enter, error=str(exc))
@@ -4084,10 +4134,41 @@ def _delivery_confirmation_env(*, host: str = "agy") -> dict[str, str]:
     return env
 
 
+def _current_stop_pid() -> int:
+    reexecuted = _env_value("THE_PILOT_REEXEC", "ORCA_AUTOPILOT_REEXEC") == "1"
+    return os.getppid() if reexecuted else os.getpid()
+
+
+def _spawn_detached(subcommand: str, argv: list[str], *, host: str) -> None:
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), subcommand, "--host", host, *argv],
+        env=_delivery_confirmation_env(host=host),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+
+
+def _persist_delivery_state(
+    conversation_id: str, state: dict[str, Any], *, loop_next: bool, action: str,
+) -> bool:
+    if loop_next:
+        _commit_loop_state(conversation_id, state, action)
+        return True
+    return save_state(conversation_id, state)
+
+
+def _receipt_outcome(outcome: str, receipt: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    prompt = receipt.get("prompt") if isinstance(receipt.get("prompt"), dict) else {}
+    observation = prompt.get("observation")
+    if outcome == "accepted" and observation in ("permission", "incarnation_replaced"):
+        return "rejected", prompt, str(observation)
+    return outcome, prompt, ""
+
+
 def _settle_accepted_auto_submit(
     conversation_id: str, state: dict[str, Any], prompt: dict[str, Any],
     *, transcript_path: str, handle: str, host: str = "agy",
-) -> str:
+) -> tuple[str, dict[str, str] | None, bool]:
     scene = str(state.get("scene") or "")
     request_id = str(prompt.get("requestId") or "").strip()
     observation = prompt.get("observation")
@@ -4102,36 +4183,117 @@ def _settle_accepted_auto_submit(
         state.update(delivery_request_id=request_id, delivery_deadline_at=time.time() + CONFIRM_DEADLINE_SECONDS)
     if not save_state(conversation_id, state):
         log_event("auto_submit_state_failed", cid=conversation_id, scene=scene, request_id=request_id)
-        return OSC_7501_WAITING_QUESTION if host == "agy" else ""
+        return (OSC_7501_WAITING_QUESTION if host == "agy" else ""), None, False
     if not confirm:
         details = {"request_id": request_id} if verified else {}
         log_event("auto_submitted", cid=conversation_id, scene=scene, verified=verified, **details)
-        return ""
+        return "", None, True
 
-    reexecuted = _env_value("THE_PILOT_REEXEC", "ORCA_AUTOPILOT_REEXEC") == "1"
-    stop_pid = os.getppid() if reexecuted else os.getpid()
+    incarnation = str(prompt.get("processIncarnation") or "")
+    if host == "codex":
+        log_event("auto_submit_accepted", cid=conversation_id, scene=scene, request_id=request_id)
+        return "", {"request_id": request_id, "incarnation": incarnation}, True
+
     try:
-        subprocess.Popen(
+        _spawn_detached(
+            "confirm-delivery",
             [
-                sys.executable, str(Path(__file__).resolve()), "confirm-delivery",
-                "--host", host,
-                "--cid", conversation_id,
-                "--user-turn", state["current_user_turn_id"],
-                "--turn-id", state["last_settled_turn_id"],
-                "--request-id", request_id,
-                "--terminal", handle,
-                "--incarnation", str(prompt.get("processIncarnation") or ""),
-                "--transcript", transcript_path,
-                "--parent-pid", str(stop_pid),
+                "--cid", conversation_id, "--user-turn", state["current_user_turn_id"],
+                "--turn-id", state["last_settled_turn_id"], "--request-id", request_id,
+                "--terminal", handle, "--incarnation", incarnation,
+                "--transcript", transcript_path, "--parent-pid", str(_current_stop_pid()),
             ],
-            env=_delivery_confirmation_env(host=host),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, close_fds=True,
+            host=host,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
-        _record_unconfirmed_delivery(conversation_id, state, request_id, "confirm_spawn_failed")
-        return OSC_7501_WAITING_QUESTION if host == "agy" else ""
+        persisted = _record_unconfirmed_delivery(conversation_id, state, request_id, "confirm_spawn_failed")
+        return OSC_7501_WAITING_QUESTION, None, persisted
     log_event("auto_submit_accepted", cid=conversation_id, scene=scene, request_id=request_id)
+    return "", None, True
+
+
+def _settle_send_outcome(
+    conversation_id: str, state: dict[str, Any], *, auto_submit: bool, outcome: str,
+    receipt: dict[str, Any], handle: str, gate: str, mode: str, turn_id: str,
+    previous_count: int, previous_text: str, transcript_path: str, host: str, loop_next: bool,
+) -> tuple[str, dict[str, str] | None, bool]:
+    scene = str(state.get("scene") or "")
+    if outcome == "none" or not auto_submit:
+        state.update(gate_action=gate, last_settled_turn_id=turn_id, auto_submitted_text="")
+    if auto_submit:
+        outcome, prompt, rejected_reason = _receipt_outcome(outcome, receipt)
+        details: dict[str, Any] = {"reason": rejected_reason} if rejected_reason else {}
+        if outcome == "accepted":
+            return _settle_accepted_auto_submit(
+                conversation_id, state, prompt, transcript_path=transcript_path, handle=handle, host=host,
+            )
+        if outcome == "rejected":
+            _rollback_auto_submit(state, previous_count, previous_text)
+            if rejected_reason == "permission":
+                state["rejected_reason"] = "permission"
+        state["delivery_status"] = outcome
+        event = {"none": "auto_submit_no_terminal", "rejected": "auto_submit_rejected", "unknown": "auto_submit_unknown"}[outcome]
+    else:
+        if handle and outcome != "accepted":
+            log_event("prefill_not_accepted", cid=conversation_id, scene=scene)
+        state["delivery_status"] = {"accepted": "prefilled", "unknown": "prefill_unknown", "rejected": "rejected", "none": "none"}[outcome]
+        event, details = "prefilled_only", {"gate": gate, "mode": mode}
+    if not _persist_delivery_state(conversation_id, state, loop_next=loop_next, action="loop_next_settle"):
+        log_event("auto_submit_state_failed" if auto_submit else "stop_state_save_failed", cid=conversation_id, scene=scene)
+        return (_osc_frame_for_delivery_status(state) if host == "agy" else ""), None, False
+    log_event(event, cid=conversation_id, scene=scene, **details)
+    return (_osc_frame_for_delivery_status(state) if host == "agy" else ""), None, True
+
+
+def _abort_pending_delivery(
+    conversation_id: str, state: dict[str, Any], *, enter: bool, previous_count: int,
+    reason: str, previous_text: str = "", clear_candidates: bool = False,
+    rejected_if_enter: bool = False, loop_next: bool = False, gate: str = "", mode: str = "",
+) -> bool:
+    scene = str(state.get("scene") or "")
+    if enter:
+        _rollback_auto_submit(state, previous_count, previous_text)
+    else:
+        state.update(last_settled_turn_id="", auto_submitted_text="")
+        _clear_delivery_confirmation(state)
+    state["delivery_status"] = "rejected" if (enter and rejected_if_enter) else "none"
+    if clear_candidates:
+        clear_suggestion(state)
+    try:
+        persisted = _persist_delivery_state(conversation_id, state, loop_next=loop_next, action=f"deliver_abort_{reason}")
+    except HookExecutionError:
+        persisted = False
+    if not persisted:
+        log_event("auto_submit_state_failed" if enter else "stop_state_save_failed", cid=conversation_id, scene=scene, reason=reason)
+        return False
+    if reason in ("stop_mode_off", "stop_without_suggestion"):
+        log_event(reason, cid=conversation_id, scene=scene)
+    elif reason in ("stop_turn_aborted", "stop_transcript_incomplete", "stop_transcript_changed", "stop_turn_incomplete"):
+        log_event(reason, cid=conversation_id, turn_id=str(state.get("candidate_turn_id") or ""))
+    elif rejected_if_enter and enter:
+        log_event("auto_submit_rejected", cid=conversation_id, scene=scene, reason=reason)
+    elif rejected_if_enter:
+        log_event("prefill_not_accepted", cid=conversation_id, scene=scene, reason=reason)
+        log_event("prefilled_only", cid=conversation_id, scene=scene, gate=gate or str(state.get("gate_action") or "pause"), mode=mode)
+    return True
+
+
+def _transcript_abort_reason(
+    transcript_path: str | None, *, host: str, user_turn: str, turn_id: str, require_completed: bool = False,
+) -> str:
+    if host == "codex":
+        steps, complete, aborted, completed, next_started = _read_codex_rollout(transcript_path)
+        if aborted:
+            return "stop_turn_aborted"
+    else:
+        steps, complete = read_steps(transcript_path, host=host)
+        completed, next_started = True, False
+    if not complete:
+        return "stop_transcript_incomplete"
+    if next_started or turn_user_identity(steps, host=host) != user_turn or turn_identity(steps) != turn_id:
+        return "stop_transcript_changed"
+    if require_completed and not completed:
+        return "stop_turn_incomplete"
     return ""
 
 
@@ -4431,7 +4593,11 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
                 return allow_response, osc(OSC_7501_DONE)
 
         agent_identity = _agent_identity_for_host(host)
-        handle = resolve_terminal(workspace_path, explicit_handle, agent_identity=agent_identity)
+        expected_incarnation = str(payload.get("terminalIncarnation") or "")
+        handle, incarnation = _resolve_terminal_binding(
+            workspace_path, explicit_handle, agent_identity=agent_identity,
+            expected_incarnation=expected_incarnation,
+        )
 
         loop_flag = {"loop_next": True} if loop_signal == "next" else {}
         candidates = [
@@ -4468,34 +4634,53 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
                 auto_submit = auto_submit and still_admitted
                 if scene in scenes and mode != "off":
                     # The host writes the transcript independently of both locks.
-                    if host == "codex":
-                        latest_steps, complete, latest_aborted = _read_codex_steps(transcript_path)
-                        if latest_aborted:
-                            log_event("stop_turn_aborted", cid=conversation_id)
-                            return allow_response, ""
-                    else:
-                        latest_steps, complete = read_steps(transcript_path, host="agy")
-                    if not complete:
-                        log_event("stop_transcript_incomplete", cid=conversation_id)
+                    abort_reason = _transcript_abort_reason(
+                        transcript_path, host=host, user_turn=user_turn, turn_id=turn_id,
+                    )
+                    if abort_reason:
+                        log_event(
+                            abort_reason, cid=conversation_id,
+                            **({"turn_id": turn_id} if abort_reason == "stop_transcript_changed" else {}),
+                        )
                         return allow_response, ""
-                    if turn_user_identity(latest_steps, host=host) != user_turn or turn_identity(latest_steps) != turn_id:
-                        log_event("stop_transcript_changed", cid=conversation_id, turn_id=turn_id)
-                        return allow_response, ""
-                    if auto_submit:
+                    if auto_submit or host == "codex":
                         state.update(
                             gate_action=gate,
-                            consecutive_auto_turns=previous_count + 1,
-                            auto_submitted_text=primary,
                             last_settled_turn_id=turn_id,
                             delivery_status="pending",
+                            auto_submitted_text=primary if auto_submit else "",
                         )
-                        if loop_signal == "next":
-                            _commit_loop_state(conversation_id, state, "loop_next_auto_submit")
-                        elif not save_state(conversation_id, state):
-                            log_event("auto_submit_state_failed", cid=conversation_id, scene=scene)
+                        if auto_submit:
+                            state["consecutive_auto_turns"] = previous_count + 1
+                        action = "loop_next_auto_submit" if auto_submit else "loop_next_prefill"
+                        if not _persist_delivery_state(
+                            conversation_id, state, loop_next=(loop_signal == "next"), action=action,
+                        ):
+                            log_event("auto_submit_state_failed" if auto_submit else "stop_state_save_failed", cid=conversation_id, scene=scene)
                             return allow_response, osc(OSC_7501_DONE)
                     elif loop_signal == "next":
                         _commit_loop_state(conversation_id, state, "loop_next_prefill")
+                    if host == "codex":
+                        deliver_argv = [
+                            "--cid", conversation_id, "--user-turn", user_turn, "--turn-id", turn_id,
+                            "--terminal", handle, "--incarnation", incarnation,
+                            "--transcript", str(transcript_path or ""), "--parent-pid", str(_current_stop_pid()),
+                            "--gate", gate_action, "--cwd", workspace_path,
+                            *(["--enter"] if auto_submit else []),
+                            *(["--loop-next"] if loop_signal == "next" else []),
+                        ]
+                        try:
+                            _spawn_detached("deliver", deliver_argv, host="codex")
+                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            log_event("send_start_failed", handle=handle, enter=auto_submit, error=str(exc))
+                            persisted = _abort_pending_delivery(
+                                conversation_id, state, enter=auto_submit, previous_count=previous_count,
+                                previous_text=previous_text, reason="send_start_failed",
+                                rejected_if_enter=True, loop_next=(loop_signal == "next"), gate=gate, mode=mode,
+                            )
+                            if not persisted:
+                                raise HookExecutionError("state_save_failed", "failed to persist delivery rollback")
+                        return allow_response, ""
                     try:
                         process = _start_terminal_send(handle, primary, enter=auto_submit)
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -4516,58 +4701,13 @@ def _evaluate_stop(payload: dict[str, Any], *, host: str = "agy") -> tuple[dict[
             outcome = "rejected" if auto_submit else "unknown"
             log_event("send_start_failed", handle=handle, enter=auto_submit, error=launch_error)
 
-        # Settle turns that had no terminal or were only eligible for prefill.
-        # Auto-submit already wrote these fields before launching.
-        if outcome == "none" or not auto_submit:
-            state.update(gate_action=gate, last_settled_turn_id=turn_id, auto_submitted_text="")
-        if auto_submit:
-            details = {}
-            if outcome == "accepted":
-                prompt = receipt.get("prompt")
-                prompt = prompt if isinstance(prompt, dict) else {}
-                observation = prompt.get("observation")
-                if observation in ("permission", "incarnation_replaced"):
-                    outcome = "rejected"
-                    details["reason"] = observation
-                else:
-                    return allow_response, _settle_accepted_auto_submit(
-                        conversation_id,
-                        state,
-                        prompt,
-                        transcript_path=transcript_path,
-                        handle=handle,
-                        host=host,
-                    )
-            if outcome == "rejected":
-                _rollback_auto_submit(state, previous_count, previous_text)
-                if details.get("reason") == "permission":
-                    state["rejected_reason"] = "permission"
-            state["delivery_status"] = outcome
-            event = {
-                "none": "auto_submit_no_terminal",
-                "rejected": "auto_submit_rejected",
-                "unknown": "auto_submit_unknown",
-            }[outcome]
-        else:
-            if handle and outcome != "accepted":
-                log_event("prefill_not_accepted", cid=conversation_id, scene=scene)
-            state["delivery_status"] = {
-                "accepted": "prefilled",
-                "unknown": "prefill_unknown",
-                "rejected": "rejected",
-                "none": "none",
-            }[outcome]
-            event = "prefilled_only"
-            details = {"gate": gate, "mode": mode}
-        if loop_signal == "next":
-            _commit_loop_state(conversation_id, state, "loop_next_settle")
-        else:
-            save_state(conversation_id, state)
-        log_event(event, cid=conversation_id, scene=scene, **details)
-        return (
-            allow_response,
-            osc(_osc_frame_for_delivery_status(state)),
+        frame, _, _ = _settle_send_outcome(
+            conversation_id, state, auto_submit=auto_submit, outcome=outcome, receipt=receipt,
+            handle=handle, gate=gate, mode=mode, turn_id=turn_id, previous_count=previous_count,
+            previous_text=previous_text, transcript_path=str(transcript_path or ""),
+            host=host, loop_next=(loop_signal == "next"),
         )
+        return allow_response, osc(frame)
 
 
 def handle_stop(payload: dict[str, Any], *, host: str = "agy") -> dict[str, Any]:
@@ -4575,12 +4715,12 @@ def handle_stop(payload: dict[str, Any], *, host: str = "agy") -> dict[str, Any]
     return _evaluate_stop(payload, host=host)[0]
 
 
-def _timeout_seconds(variable: str, default: float) -> float:
+def _timeout_seconds(variable: str, default: float, *, minimum: float = 0.0) -> float:
     try:
         milliseconds = int(os.environ.get(variable, ""))
     except ValueError:
         return default
-    return min(max(milliseconds, 0), int(default * 1000)) / 1000
+    return min(max(milliseconds, int(minimum * 1000)), int(default * 1000)) / 1000
 
 
 def _wait_for_stop_exit(parent_pid: int) -> bool:
@@ -4600,12 +4740,14 @@ def _wait_for_stop_exit(parent_pid: int) -> bool:
     return False
 
 
-def _owns_delivery_confirmation(state: dict[str, Any], args: argparse.Namespace) -> bool:
+def _owns_delivery(
+    state: dict[str, Any], args: argparse.Namespace, status: str, request_id: str | None = None,
+) -> bool:
     return (
         state.get("current_user_turn_id") == args.user_turn
         and state.get("last_settled_turn_id") == args.turn_id
-        and state.get("delivery_status") == "accepted"
-        and state.get("delivery_request_id") == args.request_id
+        and state.get("delivery_status") == status
+        and (request_id is None or state.get("delivery_request_id") == request_id)
     )
 
 
@@ -4629,14 +4771,14 @@ def _new_transcript_input(
     return latest_user
 
 
-def _poll_turn_start(args: argparse.Namespace) -> None:
+def _poll_turn_start(args: argparse.Namespace, request_id: str) -> None:
     # Polling is advisory. Repeat all decision reads after taking the session lock.
     host = getattr(args, "host", "agy")
     timeout = _timeout_seconds("THE_PILOT_CONFIRM_TIMEOUT_MS", CONFIRM_TIMEOUT_SECONDS)
     deadline = time.monotonic() + timeout
     while True:
         state = load_state(args.cid)
-        if state is None or not _owns_delivery_confirmation(state, args):
+        if state is None or not _owns_delivery(state, args, "accepted", request_id):
             return
         steps, _ = read_steps(args.transcript, hydrate=False, host=host)
         if _new_transcript_input(steps, args.user_turn, host=host) is not None:
@@ -4647,13 +4789,13 @@ def _poll_turn_start(args: argparse.Namespace) -> None:
         time.sleep(min(0.05, remaining))
 
 
-def command_confirm_delivery(args: argparse.Namespace) -> int:
+def _confirm_accepted_delivery(
+    args: argparse.Namespace, *, request_id: str, incarnation: str = "", stop_exited: bool = True,
+) -> int:
     host = getattr(args, "host", "agy")
-    stop_exited = _wait_for_stop_exit(args.parent_pid)
     if stop_exited:
-        _poll_turn_start(args)
+        _poll_turn_start(args, request_id)
     cid = args.cid
-    request_id = args.request_id
     with state_lock(cid):
         state = load_state(cid)
         if state is not None and state.get("last_confirmed_request_id") == request_id:
@@ -4664,7 +4806,7 @@ def command_confirm_delivery(args: argparse.Namespace) -> int:
                     request_id=request_id, verified=True,
                 )
             return 0
-        if state is None or not _owns_delivery_confirmation(state, args):
+        if state is None or not _owns_delivery(state, args, "accepted", request_id):
             log_event("auto_submit_superseded", cid=cid, request_id=request_id)
             return 0
 
@@ -4695,11 +4837,194 @@ def command_confirm_delivery(args: argparse.Namespace) -> int:
             _record_unconfirmed_delivery(cid, state, request_id, reason)
             and host == "agy"
             and _terminal_incarnation_matches(
-                args.terminal, args.incarnation, agent_identity=agent_identity,
+                args.terminal, incarnation or args.incarnation, agent_identity=agent_identity,
             )
         ):
             emit_osc_7501(OSC_7501_WAITING_QUESTION)
     return 0
+
+
+def command_confirm_delivery(args: argparse.Namespace) -> int:
+    return _confirm_accepted_delivery(
+        args, request_id=args.request_id, stop_exited=_wait_for_stop_exit(args.parent_pid),
+    )
+
+
+def _wait_for_codex_turn_settle(args: argparse.Namespace) -> None:
+    timeout = _timeout_seconds("THE_PILOT_POST_STOP_SETTLE_MS", CODEX_POST_STOP_SETTLE_SECONDS)
+    deadline = time.monotonic() + timeout
+    while True:
+        state = load_state(args.cid)
+        if state is None or not _owns_delivery(state, args, "pending"):
+            return
+        steps, complete, aborted, completed, next_started = _read_codex_rollout(args.transcript)
+        if (
+            completed or aborted or next_started
+            or (complete and (turn_user_identity(steps, host="codex") != args.user_turn or turn_identity(steps) != args.turn_id))
+        ):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.025, remaining))
+
+
+def _run_codex_deliver(args: argparse.Namespace) -> int:
+    cid = args.cid
+
+    def abort_pending(state: dict[str, Any], *, enter: bool, previous_count: int, reason: str, **kw: Any) -> int:
+        return 0 if _abort_pending_delivery(
+            cid, state, enter=enter, previous_count=previous_count, reason=reason, loop_next=args.loop_next, **kw,
+        ) else 2
+
+    def abort_outside(reason: str) -> int:
+        with state_lock(cid):
+            state = load_state(cid)
+            if state is None or not _owns_delivery(state, args, "pending"):
+                return 0
+            prev = max(int(state.get("consecutive_auto_turns") or 0) - 1, 0) if args.enter else int(state.get("consecutive_auto_turns") or 0)
+            return abort_pending(state, enter=args.enter, previous_count=prev, reason=reason, rejected_if_enter=True)
+
+    if not _wait_for_stop_exit(args.parent_pid):
+        return abort_outside("stop_still_running")
+    _wait_for_codex_turn_settle(args)
+    if args.incarnation and not _terminal_incarnation_matches(
+        args.terminal, args.incarnation, agent_identity=_agent_identity_for_host(args.host),
+    ):
+        return abort_outside("incarnation_replaced")
+
+    process: subprocess.Popen[str] | None = None
+    enter, gate, mode, previous_count, primary = args.enter, args.gate, "", 0, ""
+    with state_lock(cid), _file_lock(PILOT_DIR / ".pilot.lock"):
+        state = load_state(cid)
+        if state is None or not _owns_delivery(state, args, "pending"):
+            return 0
+        previous_count = max(int(state.get("consecutive_auto_turns") or 0) - 1, 0) if args.enter else int(state.get("consecutive_auto_turns") or 0)
+        scene, primary = str(state.get("scene") or ""), str(state.get("primary_text") or "")
+        abort_reason, clear_candidates, still_admitted = "", False, False
+        try:
+            profile, scenes = _load_stop_settings(cid, None)
+        except HookExecutionError as exc:
+            abort_reason, clear_candidates = exc.code, True
+        else:
+            mode, gate, still_admitted = _admit_auto_submit_policy(
+                profile, scenes, scene=scene, gate_action=args.gate, previous_count=previous_count,
+            )
+            if not primary or scene not in scenes or mode == "off":
+                abort_reason = "stop_mode_off" if (primary and scene in scenes and mode == "off") else "stop_without_suggestion"
+                clear_candidates = True
+            else:
+                abort_reason = _transcript_abort_reason(
+                    args.transcript, host=args.host, user_turn=args.user_turn, turn_id=args.turn_id, require_completed=True,
+                )
+        if abort_reason:
+            return abort_pending(
+                state, enter=args.enter, previous_count=previous_count,
+                reason=abort_reason, clear_candidates=clear_candidates,
+            )
+        enter = args.enter and still_admitted
+        if args.enter and not enter:
+            state.update(consecutive_auto_turns=previous_count, auto_submitted_text="", gate_action=gate)
+            try:
+                downgraded = _persist_delivery_state(cid, state, loop_next=args.loop_next, action="deliver_downgrade_prefill")
+            except HookExecutionError:
+                downgraded = False
+            if not downgraded:
+                log_event("auto_submit_state_failed", cid=cid, scene=scene, reason="downgrade_prefill")
+                abort_pending(state, enter=args.enter, previous_count=previous_count, reason="state_save_failed")
+                return 2
+        try:
+            process = _start_terminal_send(args.terminal, primary, enter=enter)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log_event("send_start_failed", handle=args.terminal, enter=enter, error=str(exc))
+            return abort_pending(
+                state, enter=enter, previous_count=previous_count, reason="send_start_failed",
+                rejected_if_enter=True, gate=gate, mode=mode,
+            )
+
+    send_timeout = _timeout_seconds("THE_PILOT_SEND_TIMEOUT_MS", POST_STOP_SEND_TIMEOUT_SECONDS, minimum=0.05)
+    outcome, receipt = _wait_for_terminal_receipt(process, args.terminal, enter=enter, timeout=send_timeout)
+
+    pending_confirm: dict[str, str] | None = None
+    settle_completed_turn = ""
+    with state_lock(cid):
+        state = load_state(cid)
+        if state is None:
+            return 0
+        if state.get("current_user_turn_id") != args.user_turn:
+            effective, prompt, _ = _receipt_outcome(outcome, receipt)
+            req_id = str(prompt.get("requestId") or "").strip()
+            details = {"request_id": req_id} if req_id else {}
+            new_user_turn = str(state.get("current_user_turn_id") or "")
+            expected_digest = hashlib.sha256(primary.encode("utf-8")).hexdigest()[:16]
+            same_pending = state.get("last_settled_turn_id") == args.turn_id and state.get("delivery_status") == "pending"
+            if enter and same_pending and effective in {"accepted", "unknown"} and new_user_turn.partition(":")[2] == expected_digest:
+                state["delivery_status"] = "none"
+                if not _persist_delivery_state(cid, state, loop_next=args.loop_next, action="deliver_inflight_confirmed"):
+                    log_event("auto_submit_state_failed", cid=cid, scene=str(state.get("scene") or ""))
+                    return 2
+                log_event("auto_submitted", cid=cid, scene=str(state.get("scene") or ""), verified=True, **details)
+                settle_completed_turn = new_user_turn
+            elif enter and (not same_pending or effective == "rejected"):
+                log_event("auto_submit_superseded", cid=cid, **details)
+        elif not _owns_delivery(state, args, "pending"):
+            if enter:
+                log_event("auto_submit_superseded", cid=cid)
+        else:
+            _, pending_confirm, persisted = _settle_send_outcome(
+                cid, state, auto_submit=enter, outcome=outcome, receipt=receipt, handle=args.terminal,
+                gate=gate, mode=mode, turn_id=args.turn_id, previous_count=previous_count,
+                previous_text="", transcript_path=args.transcript, host=args.host, loop_next=args.loop_next,
+            )
+            if not persisted:
+                return 2
+
+    if settle_completed_turn:
+        deadline = time.monotonic() + _timeout_seconds("THE_PILOT_POST_STOP_SETTLE_MS", CODEX_POST_STOP_SETTLE_SECONDS)
+        while True:
+            state = load_state(cid)
+            if (
+                state is None
+                or state.get("delivery_status") != "none"
+                or state.get("last_settled_turn_id") != args.turn_id
+                or state.get("current_user_turn_id") != settle_completed_turn
+            ):
+                return 0
+            steps, complete, aborted, completed, next_started = _read_codex_rollout(args.transcript)
+            rollout_user = turn_user_identity(steps, host="codex") if complete else ""
+            if (
+                aborted
+                or (complete and rollout_user not in ("", args.user_turn, settle_completed_turn))
+                or (rollout_user == settle_completed_turn and next_started)
+            ):
+                return 0
+            if complete and completed and rollout_user == settle_completed_turn:
+                _evaluate_stop(
+                    {
+                        "session_id": cid, "transcript_path": args.transcript,
+                        "cwd": args.cwd, "terminalHandle": args.terminal,
+                        "terminalIncarnation": args.incarnation, "stop_hook_active": True,
+                    },
+                    host="codex",
+                )
+                return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 0
+            time.sleep(min(0.025, remaining))
+    if pending_confirm is not None:
+        return _confirm_accepted_delivery(
+            args, request_id=pending_confirm["request_id"],
+            incarnation=pending_confirm["incarnation"], stop_exited=True,
+        )
+    return 0
+
+
+def command_deliver(args: argparse.Namespace) -> int:
+    try:
+        return _run_codex_deliver(args)
+    except HookExecutionError:
+        return 2
 
 
 def render_scenes_block(scenes: dict[str, dict[str, Any]]) -> str:
@@ -5206,12 +5531,19 @@ def build_parser() -> argparse.ArgumentParser:
     logger.add_argument("--limit", type=int, default=30)
     # argparse includes suppressed subparsers in usage and the help table.
     subparsers.metavar = "{" + ",".join(subparsers.choices) + "}"
-    confirm = subparsers.add_parser("confirm-delivery", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    confirm.add_argument("--host", choices=PILOT_HOSTS, default="agy")
-    for option in ("cid", "user-turn", "turn-id", "request-id", "terminal", "incarnation", "transcript"):
-        confirm.add_argument(f"--{option}", required=True)
-    confirm.add_argument("--parent-pid", required=True, type=int)
+    for name, default_host, extra_opts in (
+        ("confirm-delivery", "agy", ("request-id",)),
+        ("deliver", "codex", ("gate", "cwd")),
+    ):
+        sub = subparsers.add_parser(name, help=argparse.SUPPRESS)
+        subparsers._choices_actions.pop()
+        sub.add_argument("--host", choices=PILOT_HOSTS, default=default_host)
+        for option in ("cid", "user-turn", "turn-id", "terminal", "incarnation", "transcript", *extra_opts):
+            sub.add_argument(f"--{option}", required=True)
+        sub.add_argument("--parent-pid", required=True, type=int)
+        if name == "deliver":
+            sub.add_argument("--enter", action="store_true")
+            sub.add_argument("--loop-next", action="store_true")
     return parser
 
 
@@ -5229,6 +5561,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_hook(args.event, host=args.host)
     if args.command == "confirm-delivery":
         return command_confirm_delivery(args)
+    if args.command == "deliver":
+        return command_deliver(args)
     if args.command == "status":
         return command_status(args.json)
     if args.command == "sync":
