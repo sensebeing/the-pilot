@@ -44,12 +44,13 @@ belongs in the authoritative entity's lifecycle or read projection. A
 simplification or repair removes redundant tables, split state machines, and
 cross-table side effects at their source. Moving a child table wholesale into
 prefixed parent columns and a secondary status column or trimming only
-peripheral tables leaves the core complexity intact. Plan review stays in the
-Coordinator session and falsifies proposed entities, state machines, adapters,
-and configuration before freezing the blueprint and volume budget. When
-stopgap-vs-paradigm trade-offs, obsolete paradigms, or artificial constraints
-surface—even via bug, feedback, or alert triage—escalate to B-class via the
-host question tool before freezing the plan.
+peripheral tables leaves the core complexity intact. Plan review stays in the Coordinator session: it first challenges the problem
+premise and deletable legacy paradigms (escalating stopgap-vs-paradigm
+trade-offs via the host question tool), then falsifies proposed entities, state
+machines, adapters, and configuration before freezing the blueprint and volume
+budget. When stopgap-vs-paradigm trade-offs, obsolete paradigms, or artificial
+constraints surface—even via bug, feedback, or alert triage—escalate to B-class
+via the host question tool before freezing the plan.
 
 `compiler.py` renders the built-in scenes and Orca handoff instructions for
 installation. Delivery and closeout use the configured strategy and follow the
@@ -66,8 +67,11 @@ accepting dual tracks, sidecar tables or state machines, or Python wrappers and
 formatting as substitutes for structural convergence. Tests tied to obsolete
 process tables must move to domain entrypoints and authoritative entity state.
 
-On `worker_done`, the Coordinator reviews the diff and the resulting module.
-The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
+On `worker_done`, lightweight changes may complete inline reconciliation and
+gates in the wakeup turn, while heavyweight changes and fault or collaboration
+fixes must not approve merges in the same wakeup turn—they route an independent
+`architecture-re-review` (`gate=auto`) turn to step outside the diff and audit
+the whole module. The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
 reread both Anchor 0 (the initial review, original requirements, or design) and
 the product/business goals, non-goals, and architecture simplicity truth;
 inventory the current schema, state machines, subpackage responsibilities,
@@ -87,6 +91,14 @@ Before merging or rolling out migrations that backfill data, tighten
 constraints, or drop tables or columns, run a read-only check for orphan rows,
 deferred foreign keys, and historical enum or version values in the target
 environment. Record the unverified scope when that environment is inaccessible.
+
+In `closeout-and-sync`, once documentation/ledger sync, authorized closeout
+receipts, and worker/worktree cleanup are clear, the final summary report
+appends a 1–2 sentence first-principles closure verdict: emit `scene=NONE` when
+the core contradiction and paradigm have empirically converged, or explicitly
+list remaining paradigm debt and offer a root-fix `plan-and-orchestrate`
+(`gate=pause`) option when the turn only completed a stopgap or single-layer
+fix.
 
 ### Automatic updates
 

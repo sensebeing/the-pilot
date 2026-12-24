@@ -220,7 +220,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 4. **交互与验收**：
    - `worker-start`、`reply` 或 `send` 后即以 `scene=NONE` 结束回合，等待 Orca 原生唤醒（严禁后台挂 `--wait` 查信、`manage_task` 轮询或 `shell sleep`）；唤醒后执行 `orca orchestration check --environment local --json`（消费即自动标记已处理），用 `reply --id <msg_id>` 或 `send` 裁决指导：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`，与最终只读核查同轮写入，不单独起草。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
-   - `worker_done` 后主会话须对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，并按 `architecture-re-review` 完成重读起点、盘点现状、零基对账（含体量与门禁核查）；代码落地后的独立架构审查优先级为 **`{review_priority}`**，同样先审范式与可删减面（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
+   - `worker_done` 后主会话须对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，并按 `architecture-re-review` 完成重读起点、盘点现状、零基对账（重量与故障/协作修复须路由独立复审回合，禁同回合直接放行合入）；独立架构审查按 **`{review_priority}`** 先审范式与可删减面（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
    - 未达标整改或审查通过通知合入并推送 `main`，均使用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json` 派回（续跑用 `--terminal <handle>` 省略 `--worktree`）。结算后 `worker-release`，确认 `worker-list --terminal-state reclaimable` 无遗留后清理子工作区及已合入分支。"""
 
 
