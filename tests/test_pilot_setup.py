@@ -1167,11 +1167,14 @@ class CompilerTest(unittest.TestCase):
         orch_section = profile_compiler.render_orchestration_section(profile)
         plan = bundle.scenes["01-plan-and-orchestrate.md"]
         review = bundle.scenes["02-architecture-re-review.md"]
+        closeout = bundle.scenes["04-closeout-and-sync.md"]
         plan_meta, _ = profile_compiler.split_frontmatter(plan)
         review_meta, _ = profile_compiler.split_frontmatter(review)
 
         for marker in ("alter-service", "seabass", "peq."):
             self.assertNotIn(marker, bundle.gemini_block.lower())
+        for scene_text in (plan, review, closeout):
+            self.assertNotIn("dealer", scene_text.lower())
 
         for phrase in (
             "产品/业务目标与架构规则真源",
@@ -1185,14 +1188,20 @@ class CompilerTest(unittest.TestCase):
             "第一性原理前置门",
             "目标/非目标与架构真源",
             "半年后模型能稳定处理则删",
+            "先质疑前提与可删存量旧范式",
             "反向证伪尝试删减新增实体/状态机/适配层/配置",
             "无实测依据的次级优化",
             "核对目标/非目标与复发史",
             "审视需求形态与旧范式",
-            "反向证伪并尝试删减新增复杂度",
+            "先质疑前提与可删存量旧范式，再反向证伪并尝试删减新增复杂度",
         ):
             self.assertIn(phrase, plan)
+        self.assertLess(
+            plan.index("先质疑前提与可删存量旧范式"),
+            plan.index("反向证伪尝试删减新增实体/状态机/适配层/配置"),
+        )
         self.assertIn("第一性原理", str(plan_meta["fallback_prompt"]))
+        self.assertIn("可删存量旧范式", str(plan_meta["fallback_prompt"]))
         self.assertIn("确保达到设计目标、最简架构设计要求、工程质量要求", str(plan_meta["fallback_prompt"]))
 
         for phrase in (
@@ -1201,6 +1210,9 @@ class CompilerTest(unittest.TestCase):
             "适配层超过核心底座",
             "复制旧协议模拟/重复投影",
             "无合同预支列/枚举/状态机",
+            "轻量改动可在 `worker_done` 唤醒内联对账过门禁",
+            "重量改动（跨模块、状态机、Schema、0→1）与故障/协作修复不得同回合直接放行合入",
+            "须路由独立 `architecture-re-review`（`gate=auto`）跳出 diff 审全貌",
             "先审范式/可删减面再审细节",
             "双锚点（目标/非目标+Anchor 0）",
         ):
@@ -1210,10 +1222,22 @@ class CompilerTest(unittest.TestCase):
 
         for phrase in (
             "architecture-re-review",
+            "重量与故障/协作修复须路由独立复审回合，禁同回合直接放行合入",
             "先审范式与可删减面",
+            "（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）",
         ):
             self.assertIn(phrase, orch_section)
         self.assertNotIn("过渡适配层未超预算或复制旧协议模拟", orch_section)
+
+        for phrase in (
+            "第一性原理收口判读",
+            "明确范式债务",
+            "`plan-and-orchestrate`（`gate=pause`）",
+        ):
+            self.assertIn(phrase, closeout)
+        self.assertIn("第一性原理收口判读", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["deliverable"])
+        self.assertIn("明确范式债务", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
+        self.assertIn("plan-and-orchestrate（gate=pause）", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
 
         self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), 17_900)
         both_profile = resolve_user_profile(
