@@ -4947,25 +4947,43 @@ def _run_codex_deliver(args: argparse.Namespace) -> int:
 
     pending_confirm: dict[str, str] | None = None
     settle_completed_turn = ""
+    expected_settled_turn = args.turn_id
     with state_lock(cid):
         state = load_state(cid)
         if state is None:
             return 0
         if state.get("current_user_turn_id") != args.user_turn:
-            effective, prompt, _ = _receipt_outcome(outcome, receipt)
+            effective, prompt, rejected_reason = _receipt_outcome(outcome, receipt)
             req_id = str(prompt.get("requestId") or "").strip()
             details = {"request_id": req_id} if req_id else {}
             new_user_turn = str(state.get("current_user_turn_id") or "")
             expected_digest = hashlib.sha256(primary.encode("utf-8")).hexdigest()[:16]
+            matched_new_turn = new_user_turn.partition(":")[2] == expected_digest
             same_pending = state.get("last_settled_turn_id") == args.turn_id and state.get("delivery_status") == "pending"
-            if enter and same_pending and effective in {"accepted", "unknown"} and new_user_turn.partition(":")[2] == expected_digest:
+            if enter and same_pending and effective in {"accepted", "unknown"} and matched_new_turn:
                 state["delivery_status"] = "none"
                 if not _persist_delivery_state(cid, state, loop_next=args.loop_next, action="deliver_inflight_confirmed"):
                     log_event("auto_submit_state_failed", cid=cid, scene=str(state.get("scene") or ""))
                     return 2
                 log_event("auto_submitted", cid=cid, scene=str(state.get("scene") or ""), verified=True, **details)
                 settle_completed_turn = new_user_turn
-            elif enter and (not same_pending or effective == "rejected"):
+            elif enter and same_pending and effective == "rejected":
+                state.update(
+                    delivery_status="none",
+                    last_settled_turn_id="",
+                    consecutive_auto_turns=0 if matched_new_turn else previous_count,
+                )
+                _clear_delivery_confirmation(state)
+                if not _persist_delivery_state(cid, state, loop_next=args.loop_next, action="deliver_inflight_rejected"):
+                    log_event("auto_submit_state_failed", cid=cid, scene=str(state.get("scene") or ""))
+                    return 2
+                if rejected_reason:
+                    details["reason"] = rejected_reason
+                log_event("auto_submit_rejected", cid=cid, scene=str(state.get("scene") or ""), **details)
+                if matched_new_turn and rejected_reason not in ("permission", "incarnation_replaced"):
+                    settle_completed_turn = new_user_turn
+                    expected_settled_turn = ""
+            elif enter and not same_pending:
                 log_event("auto_submit_superseded", cid=cid, **details)
         elif not _owns_delivery(state, args, "pending"):
             if enter:
@@ -4986,7 +5004,7 @@ def _run_codex_deliver(args: argparse.Namespace) -> int:
             if (
                 state is None
                 or state.get("delivery_status") != "none"
-                or state.get("last_settled_turn_id") != args.turn_id
+                or state.get("last_settled_turn_id") != expected_settled_turn
                 or state.get("current_user_turn_id") != settle_completed_turn
             ):
                 return 0

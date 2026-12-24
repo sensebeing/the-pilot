@@ -11832,6 +11832,110 @@ class CodexHostRuntimeTest(unittest.TestCase):
         self.assertIn("terminal_incarnation_mismatch", (self.state / "pilot.log").read_text(encoding="utf-8"))
         self.assertEqual(read_state(self.state, cid_inc)["delivery_status"], "none")
 
+        # 4. Matching prompt arrives in-flight followed by definitive rejection (plain refused, permission,
+        # incarnation_replaced): obsolete pending reservation is cleared so Turn 2 Stop is NOT frozen,
+        # auto-turn count resets to 0, rejection reason is preserved, and replay runs ONLY for plain rejection
+        # (never for permission or incarnation_replaced).
+        for rej_label, extra_rej, expect_reason, expect_replay in (
+            ("plain-rejected", {"FAKE_SEND_ACCEPTED": "0"}, "", True),
+            (
+                "permission-rejected",
+                {"FAKE_SEND_PROMPT": json.dumps({"observation": "permission", "requestId": "R-perm", "stages": ["input_accepted"]})},
+                "permission",
+                False,
+            ),
+            (
+                "incarnation-rejected",
+                {"FAKE_SEND_PROMPT": json.dumps({"observation": "incarnation_replaced", "requestId": "R-inc", "stages": ["input_accepted"]})},
+                "incarnation_replaced",
+                False,
+            ),
+        ):
+            with self.subTest(rejection=rej_label):
+                cid_rej = f"codex-inflight-rej-{rej_label}"
+                t2_p = "匹配提示词"
+                t3_p = "第二轮后续推进"
+                r_rej = self.write_rollout(
+                    f"inflight-rej-{rej_label}.jsonl",
+                    [
+                        {"type": "session_meta", "payload": {"id": cid_rej}},
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "item_completed",
+                                "turn_id": "t1",
+                                "item": {"type": "UserMessage", "content": [{"type": "text", "text": "开始"}]},
+                            },
+                        },
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": f'<!-- pilot: {{"scene": "plan-and-orchestrate", "gate": "auto", "1": "{t2_p}"}} -->',
+                                    }
+                                ],
+                            },
+                        },
+                        {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                    ],
+                )
+                cmd_rej = self.deferred_codex_deliver(cid_rej, r_rej, turn_id="t1")
+                marker_rej = self.root / f"ran-rej-{rej_label}"
+                mut_rej = self.root / f"mut_rej_{rej_label}.py"
+                mut_rej.write_text(
+                    "import json, pathlib, subprocess, sys\n"
+                    f"marker = pathlib.Path({str(marker_rej)!r})\n"
+                    "if marker.exists():\n"
+                    "    raise SystemExit(0)\n"
+                    "marker.write_text('1', encoding='utf-8')\n"
+                    f"rollout = pathlib.Path({str(r_rej)!r})\n"
+                    f"engine = {str(self.gemini / ENGINE_REL)!r}\n"
+                    f"up = json.dumps({{'session_id': {cid_rej!r}, 'turn_id': 't2', 'transcript_path': str(rollout), 'cwd': {str(self.workspace)!r}, 'hook_event_name': 'UserPromptSubmit', 'prompt': {t2_p!r}}})\n"
+                    "subprocess.run([sys.executable, engine, 'hook', '--host', 'codex', '--event', 'UserPromptSubmit'], input=up, text=True, check=True)\n"
+                    "with rollout.open('a', encoding='utf-8') as h:\n"
+                    f"    h.write(json.dumps({{'type': 'event_msg', 'payload': {{'type': 'item_completed', 'turn_id': 't2', 'item': {{'type': 'UserMessage', 'content': [{{'type': 'text', 'text': {t2_p!r}}}]}}}}}}) + '\\n')\n"
+                    f"    h.write(json.dumps({{'type': 'response_item', 'payload': {{'type': 'message', 'role': 'assistant', 'content': [{{'type': 'output_text', 'text': '<!-- pilot: {{\"scene\": \"plan-and-orchestrate\", \"gate\": \"auto\", \"1\": \"{t3_p}\"}} -->'}}]}}}}) + '\\n')\n"
+                    f"stop_b = json.dumps({{'session_id': {cid_rej!r}, 'turn_id': 't2', 'transcript_path': str(rollout), 'cwd': {str(self.workspace)!r}, 'hook_event_name': 'Stop'}})\n"
+                    "subprocess.run([sys.executable, engine, 'hook', '--host', 'codex', '--event', 'Stop'], input=stop_b, text=True, check=True)\n"
+                    "with rollout.open('a', encoding='utf-8') as h:\n"
+                    "    h.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 't2'}}) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                sends_before = len(send_calls(self.root))
+                res_rej = self.run_codex_deliver(
+                    cmd_rej,
+                    extra_env={
+                        "FAKE_SEND_MUTATION": json.dumps([sys.executable, str(mut_rej)]),
+                        **extra_rej,
+                    },
+                )
+                self.assertEqual(res_rej.returncode, 0, res_rej.stderr)
+                rej_events = self.delivery_events(cid_rej, "auto_submit_rejected")
+                self.assertTrue(rej_events)
+                if expect_reason:
+                    self.assertEqual(rej_events[0].get("reason"), expect_reason)
+                    self.assertTrue(rej_events[0].get("request_id"))
+                if expect_replay:
+                    new_sends = self.wait_for_sends(sends_before + 2, timeout=3.0)[sends_before:]
+                    self.assertEqual([text_argument(call) for call in new_sends], [t2_p, t3_p])
+                    settled = self.wait_for_delivery_settled(cid_rej)
+                    self.assertNotEqual(settled["delivery_status"], "pending")
+                else:
+                    # Replay skipped on permission/incarnation_replaced, AND Turn 2 is unfrozen for a subsequent Stop!
+                    self.assertEqual([text_argument(call) for call in send_calls(self.root)[sends_before:]], [t2_p])
+                    st_after = read_state(self.state, cid_rej)
+                    self.assertEqual(st_after["delivery_status"], "none")
+                    self.assertEqual(st_after["last_settled_turn_id"], "")
+                    self.assertEqual(st_after["consecutive_auto_turns"], 0)
+                    # A subsequent Stop on Turn 2 is NOT frozen and spawns deliver cleanly.
+                    cmd_next = self.deferred_codex_deliver(cid_rej, r_rej, turn_id="t2")
+                    self.assertEqual(cmd_next[:1], ["deliver"])
+                    self.assertEqual(read_state(self.state, cid_rej)["consecutive_auto_turns"], 1)
+
     def test_codex_deliver_persistence_failures_fail_closed_with_exit_2(self) -> None:
         """Failure means a state-write error during Codex deliver downgrade or rollback returns 0, skips rollback, or logs a false success event."""
         for label, loop_next in (("downgrade-plain", False), ("downgrade-loop", True)):
