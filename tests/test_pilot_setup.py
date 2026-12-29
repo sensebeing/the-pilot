@@ -1371,6 +1371,105 @@ class CompilerTest(unittest.TestCase):
             codex_both.index("## 自定义质量底线"),
         )
 
+    def test_parallel_orchestration_pipeline_and_tiered_model_contracts(self) -> None:
+        # Failure means compiled guidance drops parallel read-only diagnosis
+        # probes, Contract-First cross-module parallel worktrees, Pre-Mortem
+        # regression test requirements, pipeline overlap, or tiered model
+        # selection, leaks project-specific names, or gets corrupted by `,worker`.
+        profile = resolve_user_profile(self.base, preset="recommended")
+        bundle = profile_compiler.compile_bundle(profile)
+        orch_section = profile_compiler.render_orchestration_section(profile)
+        plan = bundle.scenes["01-plan-and-orchestrate.md"]
+        delivery = bundle.scenes["03-deliver-and-verify.md"]
+
+        for forbidden in ("alter-service", "mora-darkroom", "seabass", "peq."):
+            self.assertNotIn(forbidden, bundle.gemini_block.lower())
+            for contract in PIPELINE_STAGE_CONTRACTS.values():
+                for field_value in contract.values():
+                    self.assertNotIn(forbidden, field_value.lower())
+
+        # 1. Cross-module parallel read-only diagnosis probes.
+        for phrase in (
+            "纯文档/只读/跨模块探针用 `--setup skip`",
+            "跨模块/复杂定位并发派 2–4 个只读探针（按证据面切片，禁单线程串行翻 30+ 文件）",
+        ):
+            self.assertIn(phrase, orch_section)
+            self.assertIn(phrase, bundle.gemini_block)
+        self.assertIn("跨模块定位并发派 2–4 只读探针", plan)
+        self.assertIn("`--setup skip` 按证据面切片，禁串行翻 30+ 文件", plan)
+        self.assertIn(
+            "跨模块/复杂定位并发派发 2–4 个只读探针",
+            PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
+        )
+
+        # 2. Contract-First cross-module parallel implementation.
+        for phrase in (
+            "跨服务/跨端大特性先落 ≤10 文件共享契约/Schema PR 至 `main`",
+            "基于新 `origin/main` 并行拉起 2–4 个隔离 `new-child` 按模块实施（每片 ≤25 生产文件）",
+        ):
+            self.assertIn(phrase, orch_section)
+            self.assertIn(phrase, bundle.gemini_block)
+        self.assertIn("跨服务/跨端先落 ≤10 文件契约 PR 至 `main`", plan)
+        self.assertIn("并行拉 2–4 `new-child` 按模块实施", plan)
+        self.assertIn(
+            "≤10 文件共享契约/Schema PR 至 main",
+            PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
+        )
+
+        # 3. Pre-Mortem regression test counterexamples + pipeline overlap.
+        for phrase in (
+            "3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工）",
+            "重型构建/集成测试可与只读 `guard review` 并行",
+            "Wave 1 合入 `main` 进部署/E2E 时，立即基于新 `main` SHA 拉起 Wave 2",
+        ):
+            self.assertIn(phrase, orch_section)
+            self.assertIn(phrase, bundle.gemini_block)
+        self.assertIn("Spec 附 3–5 条 Pre-Mortem 必过反例写进单测", plan)
+        self.assertIn("重型构建/集成测试可与只读 `guard review` 并行", delivery)
+        self.assertIn("Wave 1 合入 `main` 进部署/E2E 时立即基于新 `main` 拉起 Wave 2", delivery)
+        self.assertIn(
+            "必过反例（Pre-Mortem）写进回归单测才算完工",
+            PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
+        )
+        self.assertIn(
+            "重型构建/集成测试可与只读 guard review 并行",
+            PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"],
+        )
+        self.assertIn(
+            "拉起 Wave 2 实施（流水线重叠）",
+            PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"],
+        )
+
+        # 4. Complexity-tiered model selection (and `,worker` hot-switch safety).
+        tiered_clause = (
+            "按复杂度分层选型：复杂架构与并发状态机用主力强模型，"
+            "纯取证探针、文档同步、部署观测与机械补测优先轻量快模型或确定性脚本。"
+        )
+        self.assertIn(tiered_clause, orch_section)
+        self.assertIn(tiered_clause, bundle.gemini_block)
+
+        orch_block = profile_compiler.render_orchestration_block(profile)
+        switched_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={
+                "orchestration": {
+                    "worker_agents": ["agy", "codex"],
+                    "worker_models": {"agy": {"model": "gemini-4-neon-high"}},
+                }
+            },
+        )
+        switched = runtime.update_orchestration_guidance(
+            orch_block,
+            ["agy", "codex"],
+            {"agy": {"model": "gemini-4-neon-high"}},
+        )
+        self.assertEqual(
+            switched,
+            profile_compiler.render_orchestration_block(switched_profile),
+        )
+        self.assertIn(tiered_clause, switched)
+
     def test_compiled_byte_budget_across_presets_and_strategies(self) -> None:
         # Failure means generated instructions exceed the reserved GEMINI.md
         # budget once two guardrails and optional feedback guidance are present.
