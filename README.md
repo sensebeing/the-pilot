@@ -125,7 +125,7 @@ flowchart TD
 
 1. **Transcript question check**: On `Stop`, `runtime.py` inspects the conversation transcript (Antigravity `transcript.jsonl` + `transcript_full.jsonl` hydration, or Codex `rollout-*.jsonl` projection) to verify that every `ask_question`, `AskUserQuestion`, `request_user_input`, or `request_user_input_async` call in the turn has settled before allowing any prefill or auto-submit.
 2. **JSON-string-aware tag parser**: Locates the trailing `<!-- pilot: ... -->` block without regular expressions and parses it via `json.loads`. Missing, duplicate, or malformed tags fail closed.
-3. **Idempotent terminal delivery**: Records a `pending` reservation under an exclusive `fcntl` file lock before calling `orca terminal send`. If terminal delivery times out or returns an ambiguous state, auto-submit freezes until you type a message or run `,pilot recover`, preventing duplicate submissions.
+3. **Idempotent terminal & Orca Chat delivery**: Records a `pending` reservation under an exclusive `fcntl` file lock before calling `orca terminal send` (in Terminal panes) or `orca agent send` (in Orca Agent Chat sessions with `ORCA_STRUCTURED_SESSION=1` / `ORCA_AGENT_SESSION_ID`). Chat mode works across both Antigravity and Codex for `gate=auto` turns with strict isolation (never falling back to `orca terminal list` or emitting PTY OSC 7501 frames); because Orca CLI has no chat composer draft/prefill API, `confirm`, `gate=pause`, and turn-cap turns degrade explicitly (`chat_prefill_unsupported`) while persisting `,1` / `,2` / `,3` candidates for manual selection. If delivery times out or returns an ambiguous state, auto-submit freezes until you type a message or run `,pilot recover`, preventing duplicate submissions.
 
 ---
 
