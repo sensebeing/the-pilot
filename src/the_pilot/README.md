@@ -91,6 +91,28 @@ Heavyweight changes (cross-module, state-machine, schema, or 0→1) slice into
 regression tests on rework, run parallel independent architecture review +
 `guard review` without duplicating full reviews in the same engine, and default
 rework rounds to incremental `guard review` (no repeated `--force` cold starts).
+To raise effective Orca Run concurrency and cut first-round `NO-GO` rework and
+waterfall waits, the compiled orchestration and scene contracts also enforce
+four project-neutral rules within the existing byte budgets:
+(1) cross-module or complex diagnosis fans out 2–4 read-only probe workers
+(`--setup skip`, sliced by evidence surface, with evidence-only acceptance
+criteria and no code/test edits) instead of serial main-session reading across
+30+ files;
+(2) cross-service or cross-client features land a minimal shared
+contract/schema PR (≤10 files) to `main` first, then fan out 2–4 isolated
+`new-child` module implementation worktrees (≤25 production files each) from
+the updated `origin/main`;
+(3) every implementation and rework worker dispatch spec includes 3–5
+Pre-Mortem failure/concurrency/idempotency/boundary regression test cases
+required before completion (read-only probes use evidence-only acceptance
+instead), heavy build/integration verification may overlap in parallel with
+read-only `guard review` once fast unit tests pass and commit, and Wave 2 may
+start from the landed `main` SHA as soon as Wave 1 enters its deploy/E2E
+window; and
+(4) model selection stratifies by complexity—strong primary models for complex
+architecture and concurrent state machines, and fast lightweight models or
+deterministic scripts for read-only probes, documentation sync, deployment
+observation, and mechanical test additions.
 Lightweight single-module deterministic fixes draft, self-review, freeze, and
 dispatch the worker in one turn rather than splitting into three serial turns.
 The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
