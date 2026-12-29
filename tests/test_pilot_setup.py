@@ -1235,8 +1235,9 @@ class CompilerTest(unittest.TestCase):
             "无合同预支列/枚举/状态机",
             "禁在 `worker_done` 唤醒未经双锚点三步复审与独立审查直接放行合入",
             "同回合直发并 `scene=NONE` 挂起",
-            "直接以 `guard review` 作独立审查主体并复用 `GO` 回执落地",
-            "禁先派无回执同引擎子会话再冷跑二遍",
+            "非重量级仅在启用 `the-guard` 且引擎满足 `Codex > Claude Code > AGY` 时以 `guard review` 代独立审查并复用 `GO` 回执",
+            "否则按 `Codex > Claude Code > AGY` 独立审查",
+            "禁无回执同引擎双审",
             "整改轮默认增量禁用 `--force`",
             "先审范式/可删减面再审细节",
             "双锚点（目标/非目标+Anchor 0）",
@@ -1251,7 +1252,9 @@ class CompilerTest(unittest.TestCase):
             "禁未经复审与独立审查直接放行合入",
             "确定性 `gate=auto` 派发",
             "同回合直发并 `scene=NONE` 挂起",
-            "非重量级与 `guard review` 合一且整改轮禁用 `--force`",
+            "非重量级仅在启用 `the-guard` 且引擎满足 `Codex > Claude Code > AGY` 时以 `guard review` 代独立审查并复用 `GO` 回执",
+            "否则按 `Codex > Claude Code > AGY` 独立审查",
+            "整改轮默认增量禁用 `--force`",
             "先审范式与可删减面",
             "（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）",
         ):
@@ -1259,14 +1262,35 @@ class CompilerTest(unittest.TestCase):
         self.assertNotIn("过渡适配层未超预算或复制旧协议模拟", orch_section)
         self.assertNotIn("重量与故障/协作修复须路由独立复审回合", orch_section)
 
+        # Verify orchestration-only blocks (e.g., ~/.claude/CLAUDE.md) keep the
+        # enabled-the-guard and matching review_agents qualification even when
+        # the scene text is omitted and review_agents differs from Codex.
+        claude_review_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={"orchestration": {"review_agents": ["claude"]}},
+        )
+        orch_only_block = profile_compiler.render_orchestration_block(claude_review_profile)
+        self.assertIn(
+            "非重量级仅在启用 `the-guard` 且引擎满足 `Claude Code` 时以 `guard review` 代独立审查并复用 `GO` 回执，否则按 `Claude Code` 独立审查",
+            orch_only_block,
+        )
+
+        # Verify delivery and closeout consistently distinguish waiting on an
+        # in-flight worker (scene=NONE permitted) from completed delivery with
+        # remaining closeout obligations (scene=NONE forbidden).
         delivery = bundle.scenes["03-deliver-and-verify.md"]
-        self.assertIn("`worker_done` 唤醒直接通知 worker 落地并 `scene=NONE` 挂起", delivery)
+        self.assertIn("`worker_done` 唤醒直派 worker 落地并 `scene=NONE` 挂起待返回", delivery)
+        self.assertIn("交付完成且无在途 worker 等待时", delivery)
+        self.assertIn("（且无在途 worker 待唤醒）", closeout)
         self.assertIn("≤25 个生产文件/Wave", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
         self.assertIn("Pattern-Wide Sweep", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
         self.assertIn("同回合直发并 scene=NONE 挂起", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
-        self.assertIn("直接以 guard review 作独立审查主体并复用 GO 回执", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
+        self.assertIn("非重量级仅在启用 the-guard 且引擎满足 review_agents 优先级时直接以 guard review 作独立审查主体并复用 GO 回执，否则仍按 review_agents 独立审查", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
         self.assertIn("整改轮默认增量禁用 --force", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
-        self.assertIn("worker_done 唤醒回合可直接通知 worker 落地并 scene=NONE 挂起", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
+        self.assertIn("worker_done 唤醒回合可直接通知 worker 落地并 scene=NONE 挂起等待返回", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
+        self.assertIn("交付完成且无在途 worker 等待时", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
+        self.assertIn("等待已派发 worker 唤醒期间仍用 scene=NONE", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
 
         for phrase in (
             "第一性原理收口判读",

@@ -73,14 +73,19 @@ however, deterministic `gate=auto` dispatches (launching independent review or
 `guard review` after auditing the diff and whole module, sending blocking rework
 back to the implementation worker, or directing the worker to land once review
 is zero-blocker) execute in the same wakeup turn and yield with `scene=NONE`
-instead of bouncing through an idle Turn Pilot scene turn. Route
+to wait for `worker_done` instead of bouncing through an idle Turn Pilot scene
+turn. Delivery and closeout contracts distinguish waiting on an in-flight worker
+dispatch (`scene=NONE` permitted) from completed delivery with no in-flight
+worker (where remaining closeout or worktree-release obligations must route to
+`closeout-and-sync` rather than exiting with `scene=NONE`). Route
 `architecture-re-review`, `deliver-and-verify`, or `closeout-and-sync` only when
 the Coordinator needs local multi-step self-review/closeout or faces an
 unconfirmed Class B trade-off. For non-heavyweight changes (single-module or
-ordinary fault/alert fixes) in repositories with `the-guard` enabled whose
-engine satisfies `review_agents`, `guard review` serves directly as the
-independent review authority and its `GO` receipt is reused at landing—never run
-a receiptless same-engine review worker followed by a cold second `guard review`.
+ordinary fault/alert fixes), `guard review` substitutes for the independent
+reviewer and reuses its `GO` receipt at landing only when `the-guard` is enabled
+and its engine satisfies `review_agents`—never run a receiptless same-engine
+review worker followed by a cold second `guard review`, and fall back to the
+configured `review_agents` reviewer when those prerequisites are unmet.
 Heavyweight changes (cross-module, state-machine, schema, or 0→1) slice into
 ≤25 production files per wave, require Pattern-Wide Sweep plus failure-case
 regression tests on rework, run parallel independent architecture review +
