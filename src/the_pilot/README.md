@@ -67,11 +67,28 @@ accepting dual tracks, sidecar tables or state machines, or Python wrappers and
 formatting as substitutes for structural convergence. Tests tied to obsolete
 process tables must move to domain entrypoints and authoritative entity state.
 
-On `worker_done`, lightweight changes may complete inline reconciliation and
-gates in the wakeup turn, while heavyweight changes and fault or collaboration
-fixes must not approve merges in the same wakeup turn—they route an independent
-`architecture-re-review` (`gate=auto`) turn to step outside the diff and audit
-the whole module. The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
+On `worker_done`, the Coordinator must never approve a merge without completing
+dual-anchor three-step zero-based reconciliation and independent review;
+however, deterministic `gate=auto` dispatches (launching independent review or
+`guard review` after auditing the diff and whole module, sending blocking rework
+back to the implementation worker, or directing the worker to land once review
+is zero-blocker) execute in the same wakeup turn and yield with `scene=NONE`
+instead of bouncing through an idle Turn Pilot scene turn. Route
+`architecture-re-review`, `deliver-and-verify`, or `closeout-and-sync` only when
+the Coordinator needs local multi-step self-review/closeout or faces an
+unconfirmed Class B trade-off. For non-heavyweight changes (single-module or
+ordinary fault/alert fixes) in repositories with `the-guard` enabled whose
+engine satisfies `review_agents`, `guard review` serves directly as the
+independent review authority and its `GO` receipt is reused at landing—never run
+a receiptless same-engine review worker followed by a cold second `guard review`.
+Heavyweight changes (cross-module, state-machine, schema, or 0→1) slice into
+≤25 production files per wave, require Pattern-Wide Sweep plus failure-case
+regression tests on rework, run parallel independent architecture review +
+`guard review` without duplicating full reviews in the same engine, and default
+rework rounds to incremental `guard review` (no repeated `--force` cold starts).
+Lightweight single-module deterministic fixes draft, self-review, freeze, and
+dispatch the worker in one turn rather than splitting into three serial turns.
+The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:
 reread both Anchor 0 (the initial review, original requirements, or design) and
 the product/business goals, non-goals, and architecture simplicity truth;
 inventory the current schema, state machines, subpackage responsibilities,

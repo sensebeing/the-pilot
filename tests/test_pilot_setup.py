@@ -1213,6 +1213,10 @@ class CompilerTest(unittest.TestCase):
             "核对目标/非目标与复发史",
             "审视需求形态与旧范式",
             "先质疑前提与可删存量旧范式，再反向证伪并尝试删减新增复杂度",
+            "直接编排子工作区实施",
+            "≤25 生产文件/Wave",
+            "Pattern-Wide Sweep",
+            "失败反例回归单测",
         ):
             self.assertIn(phrase, plan)
         self.assertLess(
@@ -1229,24 +1233,40 @@ class CompilerTest(unittest.TestCase):
             "适配层超过核心底座",
             "复制旧协议模拟/重复投影",
             "无合同预支列/枚举/状态机",
-            "轻量改动可在 `worker_done` 唤醒内联对账过门禁",
-            "重量改动（跨模块、状态机、Schema、0→1）与故障/协作修复不得同回合直接放行合入",
-            "须路由独立 `architecture-re-review`（`gate=auto`）跳出 diff 审全貌",
+            "禁在 `worker_done` 唤醒未经双锚点三步复审与独立审查直接放行合入",
+            "同回合直发并 `scene=NONE` 挂起",
+            "直接以 `guard review` 作独立审查主体并复用 `GO` 回执落地",
+            "禁先派无回执同引擎子会话再冷跑二遍",
+            "整改轮默认增量禁用 `--force`",
             "先审范式/可删减面再审细节",
             "双锚点（目标/非目标+Anchor 0）",
         ):
             self.assertIn(phrase, review)
+        self.assertNotIn("须路由独立 `architecture-re-review`", review)
         self.assertIn("双锚点", str(review_meta["fallback_prompt"]))
         self.assertIn("确保达到最简架构与工程质量要求", str(review_meta["fallback_prompt"]))
 
         for phrase in (
             "architecture-re-review",
-            "重量与故障/协作修复须路由独立复审回合，禁同回合直接放行合入",
+            "禁未经复审与独立审查直接放行合入",
+            "确定性 `gate=auto` 派发",
+            "同回合直发并 `scene=NONE` 挂起",
+            "非重量级与 `guard review` 合一且整改轮禁用 `--force`",
             "先审范式与可删减面",
             "（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）",
         ):
             self.assertIn(phrase, orch_section)
         self.assertNotIn("过渡适配层未超预算或复制旧协议模拟", orch_section)
+        self.assertNotIn("重量与故障/协作修复须路由独立复审回合", orch_section)
+
+        delivery = bundle.scenes["03-deliver-and-verify.md"]
+        self.assertIn("`worker_done` 唤醒直接通知 worker 落地并 `scene=NONE` 挂起", delivery)
+        self.assertIn("≤25 个生产文件/Wave", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
+        self.assertIn("Pattern-Wide Sweep", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
+        self.assertIn("同回合直发并 scene=NONE 挂起", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
+        self.assertIn("直接以 guard review 作独立审查主体并复用 GO 回执", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
+        self.assertIn("整改轮默认增量禁用 --force", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
+        self.assertIn("worker_done 唤醒回合可直接通知 worker 落地并 scene=NONE 挂起", PIPELINE_STAGE_CONTRACTS["deliver-and-verify"]["quality_bar"])
 
         for phrase in (
             "第一性原理收口判读",
