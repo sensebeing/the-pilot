@@ -234,7 +234,7 @@ def _profile_for_merge(raw: dict[str, Any], where: str) -> dict[str, Any]:
 
 def _normalize_worker_models(
     raw: Any, *, preserve_clears: bool = False,
-) -> dict[str, dict[str, str | None] | None]:
+) -> dict[str, dict[str, Any] | None]:
     try:
         return normalize_worker_models(raw, clears="keep" if preserve_clears else "drop")
     except ValueError as exc:

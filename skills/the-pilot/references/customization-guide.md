@@ -24,8 +24,11 @@ The project overlay stays in the repository.
   `codex,antigravity`), ordered `worker_agents` and `review_agents`, and
   optional `worker_models`. Tier-2 `worker_agents` accepts `agy` (alias
   `antigravity`), `codex`, and `claude`. Orca launches AGY with `--agent antigravity`.
-  `worker_models` stores a `model` and optional `effort` by agent, including
-  agents outside the active order.
+  `worker_models` stores optional default `model`/`effort` and/or an optional
+  `fast` sub-slot (`{"model": ..., "effort": ...}`) by agent, including agents
+  outside the active order (supporting default-only, default+fast, or fast-only
+  configs such as Codex inheriting its primary model from `~/.codex/config.toml`
+  while setting a fast tier).
 - `pilot`: `mode` (`gate`, `confirm`, `off`) and `max_consecutive_auto_turns` (`1..50`).
 - `scenes`: enabled scenes, delivery strategy, and additional guardrails.
   Repository runbooks and current authorization govern external sends.
@@ -54,13 +57,17 @@ orchestration, account-switch recovery, and Dealer inbox messages and counts bui
 `,rr` / `,loop` usage under `pilot_activity`.
 
 Select the Tier-1 coordinator with `pilot apply --coordinator-agent <agy|codex|both>`
-(accepting `antigravity` as an alias for `agy`, and `agy,codex` / `codex,agy` for `both`). Set worker launch preferences with
-repeatable `--worker-model` flags. For example,
-`pilot apply --worker-agents agy,codex,claude --worker-model agy=gemini-4-neon-high:high`
-sets AGY first and selects its model and effort. Use `<agent>=<model>` to set a
-model and clear its saved effort. Use `<agent>=` or `<agent>=none` to remove the
-agent's model override. The JSON `worker_models` form accepts model IDs with
-colons and uses `null` to clear an agent's override.
+(accepting `antigravity` as an alias for `agy`, and `agy,codex` / `codex,agy` for `both`). Set worker launch preferences with repeatable `--worker-model` flags across
+`agy`, `codex`, and `claude` (`AGENT=MODEL[:EFFORT]` for the default tier,
+`AGENT:fast=MODEL[:EFFORT]` for the optional fast tier). For example:
+`pilot apply --worker-agents agy,codex,claude --worker-model agy=gemini-4-neon-high --worker-model agy:fast=gemini-helium-high --worker-model codex:fast=gpt-6.2-sol:medium --worker-model claude:fast=claude-haiku-4-5`
+configures AGY with both default and fast tiers while keeping Codex and Claude
+on their native defaults with dedicated fast tiers. Use `<agent>=<model>` or
+`<agent>:fast=<model>` to set a tier model and clear its saved effort; use
+`<agent>:fast=` or `<agent>:fast=none` to clear only the fast tier; use
+`<agent>=` or `<agent>=none` to remove the agent's entire override (both default
+and fast). The JSON `worker_models` form accepts model IDs with colons and uses
+`null` on an agent or its `fast` key to clear that slot.
 
 ## Safety and repair
 

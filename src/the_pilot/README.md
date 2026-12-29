@@ -110,9 +110,14 @@ read-only `guard review` once fast unit tests pass and commit, and Wave 2 may
 start from the landed `main` SHA as soon as Wave 1 enters its deploy/E2E
 window; and
 (4) model selection stratifies by complexity—strong primary models for complex
-architecture and concurrent state machines, and fast lightweight models or
-deterministic scripts for read-only probes, documentation sync, deployment
-observation, and mechanical test additions.
+architecture and concurrent state machines, and per-agent optional `fast` tier
+models (`orchestration.worker_models.<agent>.fast`, configured via
+`--worker-model AGENT:fast=MODEL[:EFFORT]` alongside default `AGENT=MODEL[:EFFORT]`,
+supporting default-only, default+fast, or fast-only entries across AGY, Codex,
+and Claude, rendered compactly in the executor clause and `,worker` hot-reload)
+or deterministic scripts for read-only probes, documentation sync, deployment
+observation, and mechanical test additions (falling back to the default tier
+when `fast` is not configured).
 Lightweight single-module deterministic fixes draft, self-review, freeze, and
 dispatch the worker in one turn rather than splitting into three serial turns.
 The `architecture-re-review` scene (and `,rr`) performs dual-anchor review:

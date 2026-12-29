@@ -747,6 +747,127 @@ class CompilerTest(unittest.TestCase):
                 self.assertEqual(runtime.update_orchestration_guidance(claude, workers, model), block)
                 self.assertEqual(runtime.update_orchestration_guidance(block, ["claude", "codex"]), claude)
 
+    def test_worker_model_fast_tier_normalization_rendering_and_invalid_specs(self) -> None:
+        # Failure means per-agent fast-tier worker model config breaks zero-migration
+        # single-owner normalization, fast-only rendering, tier fallback, or fail-closed
+        # rejection of invalid model/effort/fast structures.
+        fast_only = resolve_profile(self.base, preset=None, overrides={"orchestration": {
+            "worker_agents": ["agy", "codex", "claude"],
+            "worker_models": {
+                "antigravity": {
+                    "model": "gemini-4-neon-high",
+                    "fast": {"model": "gemini-helium-high"},
+                },
+                "codex": {
+                    "fast": {"model": "gpt-6.2-sol", "effort": " MEDIUM "},
+                },
+            },
+        }})
+        models = fast_only["orchestration"]["worker_models"]
+        self.assertEqual(models, {
+            "agy": {
+                "model": "gemini-4-neon-high",
+                "fast": {"model": "gemini-helium-high"},
+            },
+            "codex": {
+                "fast": {"model": "gpt-6.2-sol", "effort": "medium"},
+            },
+        })
+        self.assertEqual(
+            runtime.format_worker_launch_flags("agy", models),
+            "--agent antigravity --model gemini-4-neon-high",
+        )
+        self.assertEqual(
+            runtime.format_worker_launch_flags("agy", models, tier="fast"),
+            "--agent antigravity --model gemini-helium-high",
+        )
+        self.assertEqual(
+            runtime.format_worker_fast_flags("agy", models),
+            "--model gemini-helium-high",
+        )
+        self.assertEqual(
+            runtime.format_worker_launch_flags("codex", models),
+            "--agent codex",
+        )
+        self.assertEqual(
+            runtime.format_worker_launch_flags("codex", models, tier="fast"),
+            "--agent codex --model gpt-6.2-sol --effort medium",
+        )
+        self.assertEqual(
+            runtime.format_worker_fast_flags("codex", models),
+            "--model gpt-6.2-sol --effort medium",
+        )
+        # Agent without configured fast tier falls back to default flags.
+        self.assertEqual(runtime.format_worker_fast_flags("claude", models), "")
+        self.assertEqual(
+            runtime.format_worker_launch_flags("claude", models, tier="fast"),
+            "--agent claude",
+        )
+        default_only = {"agy": {"model": "gemini-4-neon-high"}}
+        self.assertEqual(
+            runtime.format_worker_launch_flags("agy", default_only, tier="fast"),
+            "--agent antigravity --model gemini-4-neon-high",
+        )
+        with self.assertRaises(ValueError):
+            runtime.format_worker_launch_flags("agy", models, tier="turbo")  # type: ignore[arg-type]
+
+        block = profile_compiler.render_orchestration_block(fast_only)
+        self.assertIn(
+            "优先使用 AGY（`--agent antigravity --model gemini-4-neon-high`；快 `--model gemini-helium-high`），"
+            "其次使用 Codex（`--agent codex`；快 `--model gpt-6.2-sol --effort medium`），"
+            "备选 Claude Code（`--agent claude`）。",
+            block,
+        )
+        self.assertIn(
+            "primary: --agent antigravity --model gemini-4-neon-high (fast: --model gemini-helium-high)",
+            runtime.worker_priority(["agy", "codex", "claude"], models),
+        )
+        self.assertIn(
+            "secondary: --agent codex (fast: --model gpt-6.2-sol --effort medium) / --agent claude",
+            runtime.worker_priority(["agy", "codex", "claude"], models),
+        )
+        reload_msg = runtime.compile_worker_hot_reload(["agy", "codex"], models)
+        self.assertIn("--agent antigravity --model gemini-4-neon-high", reload_msg)
+        self.assertIn("--agent antigravity --model gemini-helium-high", reload_msg)
+        self.assertIn("(fast: --model gemini-helium-high)", reload_msg)
+
+        # Merge/clear isolation via resolve_profile.
+        cleared_fast = resolve_profile(fast_only, preset=None, overrides={"orchestration": {
+            "worker_models": {"agy": {"fast": None}, "codex": {"fast": None}},
+        }})
+        self.assertEqual(
+            cleared_fast["orchestration"]["worker_models"],
+            {"agy": {"model": "gemini-4-neon-high"}},
+        )
+        updated_default = resolve_profile(fast_only, preset=None, overrides={"orchestration": {
+            "worker_models": {"agy": {"model": "gemini-4-neon-xhigh"}},
+        }})
+        self.assertEqual(
+            updated_default["orchestration"]["worker_models"]["agy"],
+            {"model": "gemini-4-neon-xhigh", "fast": {"model": "gemini-helium-high"}},
+        )
+
+        # Fail-closed invalid specs for default + fast slots.
+        for bad_spec in (
+            {},
+            {"effort": "high"},
+            {"effort": "high", "fast": {"model": "gemini-helium-high"}},
+            {"model": None, "fast": {"model": "gemini-helium-high"}},
+            {"fast": "gemini-helium-high"},
+            {"fast": {}},
+            {"fast": {"effort": "low"}},
+            {"fast": {"model": "bad space"}},
+            {"fast": {"model": "gemini-helium-high", "effort": "extreme"}},
+            {"fast": {"model": "gemini-helium-high", "extra": True}},
+            {"turbo": {"model": "gemini-helium-high"}},
+        ):
+            with self.subTest(bad_spec=bad_spec), self.assertRaises(ProfileError):
+                resolve_profile(
+                    self.base,
+                    preset=None,
+                    overrides={"orchestration": {"worker_models": {"agy": bad_spec}}},
+                )
+
     def test_two_tier_guidance_survives_worker_hot_switch(self) -> None:
         # Failure means generated guidance can send coordinators down an invalid
         # dispatch path, take mail before Orca wakes them, or drift on `,worker`.
@@ -1442,8 +1563,8 @@ class CompilerTest(unittest.TestCase):
 
         # 4. Complexity-tiered model selection (and `,worker` hot-switch safety).
         tiered_clause = (
-            "按复杂度分层选型：复杂架构与并发状态机用主力强模型，"
-            "纯取证探针、文档同步、部署观测与机械补测优先轻量快模型或确定性脚本。"
+            "按复杂度自主选档：复杂架构与并发状态机用默认主力档，"
+            "探针/文档/观测/机械补测切已配快模型档（未配沿用默认档）或脚本。"
         )
         self.assertIn(tiered_clause, orch_section)
         self.assertIn(tiered_clause, bundle.gemini_block)
@@ -1455,14 +1576,22 @@ class CompilerTest(unittest.TestCase):
             overrides={
                 "orchestration": {
                     "worker_agents": ["agy", "codex"],
-                    "worker_models": {"agy": {"model": "gemini-4-neon-high"}},
+                    "worker_models": {
+                        "agy": {
+                            "model": "gemini-4-neon-high",
+                            "fast": {"model": "gemini-helium-high"},
+                        },
+                        "codex": {
+                            "fast": {"model": "gpt-6.2-sol", "effort": "medium"},
+                        },
+                    },
                 }
             },
         )
         switched = runtime.update_orchestration_guidance(
             orch_block,
             ["agy", "codex"],
-            {"agy": {"model": "gemini-4-neon-high"}},
+            switched_profile["orchestration"]["worker_models"],
         )
         self.assertEqual(
             switched,
@@ -1491,6 +1620,36 @@ class CompilerTest(unittest.TestCase):
                             )
                             bundle = profile_compiler.compile_bundle(profile, project=project)
                             self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), limit)
+
+        # Three executors all configured with default + fast tiers must stay <= 18,200B.
+        three_tier_profile = resolve_user_profile(
+            self.base,
+            preset="recommended",
+            overrides={
+                "orchestration": {
+                    "worker_agents": ["agy", "codex", "claude"],
+                    "worker_models": {
+                        "agy": {
+                            "model": "gemini-4-neon-high",
+                            "fast": {"model": "gemini-helium-high"},
+                        },
+                        "codex": {
+                            "model": "gpt-6.2-sol",
+                            "effort": "medium",
+                            "fast": {"model": "gpt-6.2-mini", "effort": "low"},
+                        },
+                        "claude": {
+                            "model": "claude-opus-4-6",
+                            "fast": {"model": "claude-haiku-4-5"},
+                        },
+                    },
+                }
+            },
+        )
+        three_tier_bundle = profile_compiler.compile_bundle(three_tier_profile)
+        self.assertLessEqual(len(three_tier_bundle.gemini_block.encode("utf-8")), 18_200)
+        for forbidden in ("alter-service", "mora-darkroom", "peq."):
+            self.assertNotIn(forbidden, three_tier_bundle.gemini_block.lower())
 
     def test_gemini_merge_is_non_destructive_and_idempotent(self) -> None:
         block = compile_bundle(
@@ -3440,6 +3599,118 @@ class EngineTest(unittest.TestCase):
         cleared = apply_profile(self.root, self.gemini, "--worker-model", "agy=", "--worker-model", "codex=none")
         self.assertEqual(cleared["worker_models"], {})
         self.assertNotIn("worker_models", read_json(self.gemini / PROFILE_REL)["orchestration"])
+
+    def test_worker_model_fast_tier_cli_merge_clear_and_profile_combine(self) -> None:
+        # Failure means CLI fast-tier overrides lose the sibling default/fast slot
+        # on merge or `--profile` combination, fail to prune fast-only clears,
+        # accept malformed/conflicting CLI tiers, or skip live session hot-reload.
+        dual = apply_profile(
+            self.root,
+            self.gemini,
+            "--worker-agents", "agy,codex,claude",
+            "--worker-model", "agy=gemini-4-neon-high:high",
+            "--worker-model", "agy:fast=gemini-helium-high:low",
+            "--worker-model", "codex:fast=gpt-6.2-sol:medium",
+        )
+        self.assertEqual(dual["worker_models"], {
+            "agy": {
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "fast": {"model": "gemini-helium-high", "effort": "low"},
+            },
+            "codex": {
+                "fast": {"model": "gpt-6.2-sol", "effort": "medium"},
+            },
+        })
+        gemini_text = (self.gemini / GEMINI_REL).read_text(encoding="utf-8")
+        self.assertIn(
+            "AGY（`--agent antigravity --model gemini-4-neon-high --effort high`；快 `--model gemini-helium-high --effort low`）",
+            gemini_text,
+        )
+        self.assertIn(
+            "Codex（`--agent codex`；快 `--model gpt-6.2-sol --effort medium`）",
+            gemini_text,
+        )
+
+        # Updating default model preserves existing fast tier (and clears omitted default effort).
+        updated_default = apply_profile(
+            self.root, self.gemini, "--worker-model", "agy=gemini-4-neon-xhigh"
+        )
+        self.assertEqual(updated_default["worker_models"]["agy"], {
+            "model": "gemini-4-neon-xhigh",
+            "fast": {"model": "gemini-helium-high", "effort": "low"},
+        })
+
+        # Updating fast model preserves default model (and clears omitted fast effort).
+        updated_fast = apply_profile(
+            self.root, self.gemini, "--worker-model", "agy:fast=gemini-helium-high"
+        )
+        self.assertEqual(updated_fast["worker_models"]["agy"], {
+            "model": "gemini-4-neon-xhigh",
+            "fast": {"model": "gemini-helium-high"},
+        })
+
+        # Live session reloads once when fast tier changes.
+        session = "fast-tier-reload"
+        self.pre(session, "开始")
+        apply_profile(self.root, self.gemini, "--worker-model", "agy:fast=gemini-helium-flash")
+        reloaded = self.injection(self.pre(session, "继续"))
+        self.assertIn("<orca_worker_agent_hot_reload>", reloaded)
+        self.assertIn("--agent antigravity --model gemini-4-neon-xhigh", reloaded)
+        self.assertIn("--agent antigravity --model gemini-helium-flash", reloaded)
+        self.assertEqual(json.loads(self.pre(session, "下一轮").stdout), {})
+
+        # Clearing only fast keeps default model; clearing fast on fast-only agent prunes empty {}.
+        fast_cleared = apply_profile(
+            self.root, self.gemini,
+            "--worker-model", "agy:fast=none",
+            "--worker-model", "codex:fast=none",
+        )
+        self.assertEqual(fast_cleared["worker_models"], {
+            "agy": {"model": "gemini-4-neon-xhigh"},
+        })
+        self.assertNotIn("codex", read_json(self.gemini / PROFILE_REL)["orchestration"]["worker_models"])
+
+        # Clearing whole agent removes both default and fast slots.
+        apply_profile(self.root, self.gemini, "--worker-model", "agy:fast=gemini-helium-high")
+        all_cleared = apply_profile(self.root, self.gemini, "--worker-model", "agy=none")
+        self.assertEqual(all_cleared["worker_models"], {})
+        self.assertNotIn("worker_models", read_json(self.gemini / PROFILE_REL)["orchestration"])
+
+        # `--profile` + `--worker-model` merges slots per agent instead of shallow-overwriting.
+        profile_json = json.dumps({
+            "orchestration": {
+                "worker_agents": ["agy", "codex"],
+                "worker_models": {"antigravity": {"model": "gemini-4-neon-high"}},
+            }
+        })
+        merged_cli = apply_profile(
+            self.root,
+            self.gemini,
+            "--profile", profile_json,
+            "--worker-model", "agy:fast=gemini-helium-high",
+        )
+        self.assertEqual(merged_cli["worker_models"], {
+            "agy": {
+                "model": "gemini-4-neon-high",
+                "fast": {"model": "gemini-helium-high"},
+            }
+        })
+
+        # Invalid tier names, duplicates (including aliases), and whole-clear/fast conflicts fail closed.
+        for bad_args in (
+            ("--worker-model", "agy:turbo=gemini-helium-high"),
+            ("--worker-model", "agy:=gemini-helium-high"),
+            ("--worker-model", ":fast=gemini-helium-high"),
+            ("--worker-model", "agy:fast=:low"),
+            ("--worker-model", "agy:fast=a", "--worker-model", "antigravity:fast=b"),
+            ("--worker-model", "agy=none", "--worker-model", "agy:fast=gemini-helium-high"),
+            ("--worker-model", "agy:fast=gemini-helium-high", "--worker-model", "agy=none"),
+            ("--worker-model", "agy=none", "--worker-model", "agy:fast=none"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                result = run_setup(self.root, self.gemini, "apply", *bad_args)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_agy_worker_switch_and_model_change_reload_active_sessions(self) -> None:
         """Live coordinators must receive new flags once, while dispatched workers stay silent."""
@@ -9304,6 +9575,62 @@ class GlobalGuidanceTest(unittest.TestCase):
         report = json.loads(run_setup_default(self.root, "status").stdout)
         self.assertEqual(report["drift"], [], report["drift"])
 
+    def test_worker_fast_tier_hot_switch_round_trips_across_all_guidance_files(self) -> None:
+        # Failure means `,worker` hot-switching corrupts or drifts the compact
+        # fast-tier executor clause across GEMINI.md, ~/.claude/CLAUDE.md, or
+        # ~/.codex/AGENTS.md, or drops fast-tier flags from hot-reload output.
+        self.seed_guidance()
+        self.default_apply(
+            "--preset", "recommended",
+            "--worker-agents", "agy,codex,claude",
+            "--worker-model", "agy=gemini-4-neon-high",
+            "--worker-model", "agy:fast=gemini-helium-high",
+            "--worker-model", "codex:fast=gpt-6.2-sol:medium",
+        )
+        claude_path = self.home / ".claude/CLAUDE.md"
+        codex_path = self.home / ".codex/AGENTS.md"
+        gemini_path = self.gemini / GEMINI_REL
+        claude_seed = self.guidance[claude_path]
+        codex_seed = self.guidance[codex_path]
+
+        for target, expected_order, expected_primary_fast in (
+            ("codex", ["codex", "agy", "claude"], "--agent codex --model gpt-6.2-sol --effort medium"),
+            ("agy", ["agy", "codex", "claude"], "--agent antigravity --model gemini-helium-high"),
+        ):
+            with self.subTest(target=target):
+                result = run_default_engine(
+                    self.root, self.gemini, self.state, "worker", target, "--json"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                payload_out = json.loads(result.stdout)
+                self.assertEqual(payload_out["worker_agents"], expected_order)
+
+                profile = read_json(self.gemini / PROFILE_REL)
+                bundle = profile_compiler.compile_bundle(profile)
+                expected_gemini = profile_compiler.merge_gemini_md("", bundle.gemini_block)
+                expected_claude = profile_compiler.merge_orchestration_md(
+                    claude_seed, profile_compiler.render_orchestration_block(profile)
+                )
+                expected_codex = profile_compiler.merge_codex_agents_md(
+                    codex_seed, bundle.gemini_block
+                )
+                self.assertEqual(gemini_path.read_text(encoding="utf-8"), expected_gemini)
+                self.assertEqual(claude_path.read_text(encoding="utf-8"), expected_claude)
+                self.assertEqual(codex_path.read_text(encoding="utf-8"), expected_codex)
+                report = json.loads(run_setup_default(self.root, "status").stdout)
+                self.assertEqual(report["drift"], [], report["drift"])
+
+                reload_msg = runtime.compile_worker_hot_reload(
+                    expected_order, profile["orchestration"]["worker_models"]
+                )
+                self.assertIn(
+                    runtime.format_worker_launch_flags(
+                        expected_order[0], profile["orchestration"]["worker_models"]
+                    ),
+                    reload_msg,
+                )
+                self.assertIn(expected_primary_fast, reload_msg)
+
     def test_invalid_installed_worker_models_block_hooks_and_guidance_writes(self) -> None:
         """Corrupt launch preferences must be reported without publishing fallback guidance."""
         self.seed_guidance()
@@ -9317,10 +9644,12 @@ class GlobalGuidanceTest(unittest.TestCase):
         ])
         hook_payload = payload("invalid-worker-models", lastUserInput=command, transcriptPath=str(transcript))
         invalid = (
-            [], {"agy": None}, {"agy": "bad"}, {"agy": {"model": 123}},
+            [], {"agy": None}, {"agy": "bad"}, {"agy": {}}, {"agy": {"model": 123}},
             {"agy": {"model": "bad\nvalue"}}, {"agy": {"model": "neon", "effort": "extreme"}},
             {"agy": {"model": "neon", "extra": True}}, {"unknown": {"model": "neon"}},
             {"agy": {"model": "neon"}, "antigravity": {"model": "neon"}},
+            {"agy": {"effort": None}}, {"agy": {"fast": None}},
+            {"agy": {"fast": {"effort": "low"}}}, {"agy": {"model": "neon", "fast": None}},
         )
         for models in invalid:
             with self.subTest(models=models):

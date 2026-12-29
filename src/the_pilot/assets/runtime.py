@@ -1173,11 +1173,33 @@ def canonical_worker_model_keys(raw: Any) -> dict[str, Any]:
     return models
 
 
+def _normalize_worker_model_slot(
+    spec: Any,
+    where: str,
+    *,
+    clears: Literal["keep", "drop", "reject"],
+) -> dict[str, str | None]:
+    if not isinstance(spec, dict):
+        raise ValueError(f"{where} 必须是 JSON 对象")
+    unknown = spec.keys() - {"model", "effort"}
+    if unknown:
+        raise ValueError(f"{where} 含未知字段 {sorted(unknown, key=str)}")
+    model = spec.get("model")
+    if not is_worker_model_id(model):
+        raise ValueError(f"{where}.model 必须是无空白、控制字符或反引号的非空字符串")
+    slot: dict[str, str | None] = {"model": model}
+    if spec.get("effort") is not None:
+        slot["effort"] = normalize_worker_effort(spec["effort"], f"{where}.effort")
+    elif clears == "keep" and "effort" in spec:
+        slot["effort"] = None
+    return slot
+
+
 def normalize_worker_models(
     raw: Any, *, clears: Literal["keep", "drop", "reject"] = "drop",
-) -> dict[str, dict[str, str | None] | None]:
+) -> dict[str, dict[str, Any] | None]:
     """Validate launch preferences, retaining null directives only while merging."""
-    models: dict[str, dict[str, str | None] | None] = {}
+    models: dict[str, dict[str, Any] | None] = {}
     for agent, spec in canonical_worker_model_keys(raw).items():
         if spec is None and clears != "reject":
             if clears == "keep":
@@ -1186,22 +1208,44 @@ def normalize_worker_models(
         where = f"orchestration.worker_models.{agent}"
         if not isinstance(spec, dict):
             raise ValueError(f"{where} 必须是 JSON 对象")
-        unknown = spec.keys() - {"model", "effort"}
+        unknown = spec.keys() - {"model", "effort", "fast"}
         if unknown:
             raise ValueError(f"{where} 含未知字段 {sorted(unknown, key=str)}")
-        model = spec.get("model")
-        if not is_worker_model_id(model):
-            raise ValueError(f"{where}.model 必须是无空白、控制字符或反引号的非空字符串")
-        config: dict[str, str | None] = {"model": model}
-        if spec.get("effort") is not None:
-            config["effort"] = normalize_worker_effort(spec["effort"], f"{where}.effort")
-        elif clears == "keep" and "effort" in spec:
-            config["effort"] = None
+        if not spec:
+            raise ValueError(f"{where} 必须至少配置 model 或 fast")
+        config: dict[str, Any] = {}
+        if "model" in spec:
+            model = spec["model"]
+            if not is_worker_model_id(model):
+                raise ValueError(f"{where}.model 必须是无空白、控制字符或反引号的非空字符串")
+            config["model"] = model
+            if spec.get("effort") is not None:
+                config["effort"] = normalize_worker_effort(spec["effort"], f"{where}.effort")
+            elif clears == "keep" and "effort" in spec:
+                config["effort"] = None
+        elif "effort" in spec:
+            if spec["effort"] is not None or clears == "reject":
+                raise ValueError(f"{where}.effort 不能在未配置 {where}.model 时单独指定")
+            if clears == "keep":
+                config["effort"] = None
+        if "fast" in spec:
+            fast = spec["fast"]
+            if fast is None:
+                if clears == "reject":
+                    raise ValueError(f"{where}.fast 必须是 JSON 对象")
+                if clears == "keep":
+                    config["fast"] = None
+            else:
+                config["fast"] = _normalize_worker_model_slot(fast, f"{where}.fast", clears=clears)
+        if not config:
+            if clears == "drop":
+                continue
+            raise ValueError(f"{where} 必须至少配置 model 或 fast")
         models[agent] = config
     return models
 
 
-def current_worker_models(profile: dict[str, Any]) -> dict[str, dict[str, str]]:
+def current_worker_models(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
     orchestration = profile.get("orchestration")
     return (orchestration.get("worker_models") or {}) if isinstance(orchestration, dict) else {}
 
@@ -1210,23 +1254,56 @@ def format_agent_order(agents: Sequence[str]) -> str:
     return " > ".join(AGENT_LABELS[agent] for agent in agents)
 
 
-def format_worker_launch_flags(
-    agent: str, worker_models: Mapping[str, Mapping[str, str]] | None = None,
-) -> str:
-    flags = f"--agent {ORCA_AGENT_IDS[agent]}"
-    spec = (worker_models or {}).get(agent, {})
-    if model := spec.get("model"):
-        flags += f" --model {shlex.quote(model)}"
-        if effort := spec.get("effort"):
-            flags += f" --effort {shlex.quote(effort)}"
+def _format_model_flags(spec: Mapping[str, Any] | None) -> str:
+    if not isinstance(spec, Mapping):
+        return ""
+    model = spec.get("model")
+    if not isinstance(model, str) or not model:
+        return ""
+    flags = f"--model {shlex.quote(model)}"
+    effort = spec.get("effort")
+    if isinstance(effort, str) and effort:
+        flags += f" --effort {shlex.quote(effort)}"
     return flags
 
 
-def format_worker_executor_clause(
-    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+def format_worker_fast_flags(
+    agent: str, worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
-    entries = [f"{AGENT_LABELS[agent]}（`{format_worker_launch_flags(agent, worker_models)}`）"
-               for agent in workers]
+    spec = (worker_models or {}).get(agent, {})
+    fast = spec.get("fast") if isinstance(spec, Mapping) else None
+    return _format_model_flags(fast)
+
+
+def format_worker_launch_flags(
+    agent: str,
+    worker_models: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    tier: Literal["default", "fast"] = "default",
+) -> str:
+    if tier not in {"default", "fast"}:
+        raise ValueError(f"未知 worker 模型档位 {tier!r}")
+    flags = f"--agent {ORCA_AGENT_IDS[agent]}"
+    spec = (worker_models or {}).get(agent, {})
+    fast = spec.get("fast") if tier == "fast" and isinstance(spec, Mapping) else None
+    model_flags = _format_model_flags(fast) if isinstance(fast, Mapping) else _format_model_flags(spec)
+    return f"{flags} {model_flags}" if model_flags else flags
+
+
+def _format_worker_executor_entry(
+    agent: str, worker_models: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    default_flags = format_worker_launch_flags(agent, worker_models)
+    fast_flags = format_worker_fast_flags(agent, worker_models)
+    if fast_flags:
+        return f"{AGENT_LABELS[agent]}（`{default_flags}`；快 `{fast_flags}`）"
+    return f"{AGENT_LABELS[agent]}（`{default_flags}`）"
+
+
+def format_worker_executor_clause(
+    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    entries = [_format_worker_executor_entry(agent, worker_models) for agent in workers]
     clause = f"优先使用 {entries[0]}"
     if len(entries) > 1:
         clause += f"，其次使用 {entries[1]}"
@@ -1236,7 +1313,7 @@ def format_worker_executor_clause(
 
 
 def format_worker_secondary_hint(
-    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     if len(workers) <= 1:
         return ""
@@ -1244,21 +1321,38 @@ def format_worker_secondary_hint(
     return f"次选 {alternatives}；"
 
 
-def worker_priority(
-    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+def _format_worker_priority_slot(
+    agent: str, worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
-    primary, *alternatives = [format_worker_launch_flags(agent, worker_models) for agent in workers]
+    default_flags = format_worker_launch_flags(agent, worker_models)
+    fast_flags = format_worker_fast_flags(agent, worker_models)
+    return f"{default_flags} (fast: {fast_flags})" if fast_flags else default_flags
+
+
+def worker_priority(
+    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    primary, *alternatives = [_format_worker_priority_slot(agent, worker_models) for agent in workers]
     secondary = f", secondary: {' / '.join(alternatives)}" if alternatives else ""
     return f"Orca Worker Priority: {format_agent_order(workers)} (primary: {primary}{secondary})"
 
 
 def compile_worker_hot_reload(
-    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+    workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
+    primary_default = format_worker_launch_flags(workers[0], worker_models)
+    if format_worker_fast_flags(workers[0], worker_models):
+        primary_fast = format_worker_launch_flags(workers[0], worker_models, tier="fast")
+        launch_clause = (
+            f"本会话后续 worker-start 常规用 {primary_default}，"
+            f"高确定性/轻量任务可切快模型档 {primary_fast}。"
+        )
+    else:
+        launch_clause = f"本会话后续所有 worker-start 调用立即使用 {primary_default}。"
     return (
         "<orca_worker_agent_hot_reload>\n"
         f"{worker_priority(workers, worker_models)}。立即覆盖本会话启动时的旧设定，"
-        f"本会话后续所有 worker-start 调用立即使用 {format_worker_launch_flags(workers[0], worker_models)}。"
+        f"{launch_clause}"
         "其他编排与审查边界保持不变。\n</orca_worker_agent_hot_reload>"
     )
 
@@ -1273,9 +1367,17 @@ def _replace_priority(text: str, marker: str, priority: str) -> str:
 
 def _after_worker_clause_entry(text: str) -> str | None:
     label, start, flags = text.partition("（`--agent ")
-    _, end, tail = flags.partition("`）")
-    if start and end and label.strip() in AGENT_LABELS.values():
-        return tail
+    if not start or label.strip() not in AGENT_LABELS.values():
+        return None
+    default_tail, close_tick, rest = flags.partition("`")
+    if not close_tick or not default_tail or "\n" in default_tail or "）" in default_tail:
+        return None
+    if rest.startswith("）"):
+        return rest[1:]
+    if rest.startswith("；快 `--model "):
+        fast_tail, fast_end, tail = rest.removeprefix("；快 `--model ").partition("`）")
+        if fast_end and fast_tail and "\n" not in fast_tail and "）" not in fast_tail:
+            return tail
     return None
 
 
@@ -1315,7 +1417,7 @@ def _replace_worker_example(line: str, primary: str, secondary_hint: str) -> str
 
 
 def replace_worker_guidance(
-    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     """Replace executor slots without owning or reproducing orchestration rules."""
     priority = format_agent_order(workers)
@@ -1331,7 +1433,7 @@ def replace_worker_guidance(
 
 
 def update_orchestration_guidance(
-    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str | None:
     """Refresh worker slots inside the single managed orchestration block.
 
@@ -1381,7 +1483,7 @@ def _profile_block_bounds(text: str) -> tuple[int, int] | None:
 
 
 def _update_codex_agents_worker_guidance(
-    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, str]] | None = None,
+    text: str, workers: Sequence[str], worker_models: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str | None:
     """Refresh worker slots in ``~/.codex/AGENTS.md`` across profile or legacy blocks."""
     has_profile = any(
@@ -1403,7 +1505,7 @@ def _update_codex_agents_worker_guidance(
     return text
 
 
-def set_worker_agents(target: str) -> tuple[bool, list[str], list[str], dict[str, dict[str, str]]]:
+def set_worker_agents(target: str) -> tuple[bool, list[str], list[str], dict[str, dict[str, Any]]]:
     primary = normalize_worker_agent(target)
     if primary is None:
         return False, [], [], {}
