@@ -51,6 +51,7 @@ interactive picker open with a bounded `clock.sleep` (which wakes immediately on
 reply) rather than ending immediately with `scene=NONE`; Codex `Stop` also
 enforces a bounded once-per-turn hold if `clock.sleep` was skipped.
 Do not invent authorization from a scene or change existing write safety gates.
+In Orca Agent Chat sessions (`ORCA_STRUCTURED_SESSION=1` / `ORCA_AGENT_SESSION_ID`) across both Antigravity and Codex, `gate=auto` turns verify the live chat binding via `orca agent show` and submit through `orca agent send` using the same delivery state machine (with zero terminal fallback or PTY OSC 7501 output). Because Orca CLI has no chat composer draft/prefill API, `confirm`, `gate=pause`, and turn-cap turns degrade explicitly (`chat_prefill_unsupported`) while persisting `,1`/`,2`/`,3` candidates for manual selection.
 
 Runtime commands select the installation with `THE_PILOT_GEMINI_DIR`.
 For tests use a temporary root. Never use real user directories as fixtures.

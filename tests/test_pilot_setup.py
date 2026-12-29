@@ -119,8 +119,8 @@ if args[:2] == ["terminal", "list"]:
             for index in range(count)
         ]
     print(json.dumps({"ok": True, "result": {"terminals": terminals}}, ensure_ascii=False))
-elif args[:2] == ["terminal", "send"]:
-    if os.environ.get("FAKE_REQUIRE_SAME_HOOK") == "1":
+elif args[:2] in (["terminal", "send"], ["agent", "send"]):
+    if args[0] == "terminal" and os.environ.get("FAKE_REQUIRE_SAME_HOOK") == "1":
         if (root / "stop-pid").read_text(encoding="utf-8") != str(os.getppid()):
             sys.exit("Enter was sent by a different process than Stop's terminal lookup")
     send_mutation = os.environ.get("FAKE_SEND_MUTATION")
@@ -136,21 +136,54 @@ elif args[:2] == ["terminal", "send"]:
     sleep_ms = os.environ.get("FAKE_SEND_SLEEP_MS")
     if sleep_ms:
         time.sleep(int(sleep_ms) / 1000)
-    result = os.environ.get("FAKE_SEND_RESULT")
-    if result == "refused":
-        print(json.dumps({
-            "ok": False,
-            "error": {"code": "agent_prompt_blocked"},
-            "result": {"send": {"accepted": False, "refusedReason": "permission"}},
-        }))
-        sys.exit(1)
-    if result == "invalid":
-        print("not-json")
+    if args[0] == "terminal":
+        result = os.environ.get("FAKE_SEND_RESULT")
+        if result == "refused":
+            print(json.dumps({
+                "ok": False,
+                "error": {"code": "agent_prompt_blocked"},
+                "result": {"send": {"accepted": False, "refusedReason": "permission"}},
+            }))
+            sys.exit(1)
+        if result == "invalid":
+            print("not-json")
+        else:
+            receipt = {"accepted": os.environ.get("FAKE_SEND_ACCEPTED", "1") != "0"}
+            if "FAKE_SEND_PROMPT" in os.environ:
+                receipt["prompt"] = json.loads(os.environ["FAKE_SEND_PROMPT"])
+            print(json.dumps({"ok": True, "result": {"send": receipt}}, ensure_ascii=False))
     else:
-        receipt = {"accepted": os.environ.get("FAKE_SEND_ACCEPTED", "1") != "0"}
-        if "FAKE_SEND_PROMPT" in os.environ:
-            receipt["prompt"] = json.loads(os.environ["FAKE_SEND_PROMPT"])
-        print(json.dumps({"ok": True, "result": {"send": receipt}}, ensure_ascii=False))
+        result = os.environ.get("FAKE_CHAT_SEND_RESULT") or os.environ.get("FAKE_SEND_RESULT")
+        if result == "agent_unknown":
+            print(json.dumps({"ok": False, "error": {"code": "agent_unknown"}}))
+            sys.exit(1)
+        if result == "refused":
+            print(json.dumps({"ok": True, "result": {"status": "refused"}}))
+        elif result == "invalid":
+            print("not-json")
+        else:
+            session_id = (args[args.index("--id") + 1] if "--id" in args else "").removeprefix("orca_session_id:")
+            receipt = {"v": 1, "kind": "chat", "orcaSessionId": session_id, "delivery": os.environ.get("FAKE_CHAT_DELIVERY", "admitted_queued")}
+            req_id = os.environ.get("FAKE_CHAT_REQUEST_ID", "req-chat-1")
+            if req_id:
+                receipt["requestId"] = req_id
+            print(json.dumps({"ok": True, "result": {"status": "accepted", "receipt": receipt}}, ensure_ascii=False))
+elif args[:2] == ["agent", "show"]:
+    show_mutation = os.environ.get("FAKE_SHOW_MUTATION")
+    if show_mutation:
+        subprocess.run(json.loads(show_mutation), stdout=subprocess.DEVNULL, check=True, timeout=5)
+    if os.environ.get("FAKE_CHAT_SHOW_EXIT"):
+        print(json.dumps({"ok": False, "error": {"code": "agent_unknown"}}))
+        sys.exit(int(os.environ["FAKE_CHAT_SHOW_EXIT"]))
+    if "FAKE_CHAT_SHOW_JSON" in os.environ:
+        print(os.environ["FAKE_CHAT_SHOW_JSON"])
+    else:
+        session_id = (args[2] if len(args) > 2 else "").removeprefix("orca_session_id:")
+        agent = os.environ.get("FAKE_CHAT_AGENT") or os.environ.get("FAKE_AGENT_IDENTITY", "antigravity")
+        print(json.dumps({
+            "ok": True,
+            "result": {"orcaSessionId": session_id, "kind": "chat", "places": [{"kind": "chat", "agent": agent, "worktreeId": "folder:test-folder-1"}]},
+        }, ensure_ascii=False))
 else:
     print(json.dumps({"ok": False}))
 """
@@ -348,6 +381,18 @@ def calls(root: Path) -> list[list[str]]:
 
 def send_calls(root: Path) -> list[list[str]]:
     return [item for item in calls(root) if item[:2] == ["terminal", "send"]]
+
+
+def terminal_list_calls(root: Path) -> list[list[str]]:
+    return [item for item in calls(root) if item[:2] == ["terminal", "list"]]
+
+
+def agent_show_calls(root: Path) -> list[list[str]]:
+    return [item for item in calls(root) if item[:2] == ["agent", "show"]]
+
+
+def agent_send_calls(root: Path) -> list[list[str]]:
+    return [item for item in calls(root) if item[:2] == ["agent", "send"]]
 
 
 def text_argument(argv: list[str]) -> str:
@@ -13323,6 +13368,315 @@ class CodexHostRuntimeTest(unittest.TestCase):
             )
             self.assertIn("`ask_question`", injected)
             self.assertNotIn("request_user_input", injected)
+
+
+class OrcaChatModeTest(unittest.TestCase):
+    """End-to-end runtime contracts for Orca Agent Chat sessions across AGY and Codex."""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.gemini, self.state, self.workspace = self.root / "gemini", self.root / "state", self.root / "ws"
+        self.osc_target = self.root / "chat-osc.log"
+        write_json(self.workspace / ".pilot/project.json", PROJECT)
+        self.orca_path = fake_orca(self.root)
+        apply_profile(self.root, self.gemini, "--preset", "recommended")
+
+    def chat_env(
+        self, session_id: str = "chat-sess-1", *, agent: str = "antigravity", extra: dict[str, str | None] | None = None,
+    ) -> dict[str, str | None]:
+        env: dict[str, str | None] = {
+            "ORCA_STRUCTURED_SESSION": "1",
+            "ORCA_AGENT_SESSION_ID": session_id,
+            "ORCA_CLI_COMMAND": str(self.orca_path),
+            "FAKE_CHAT_AGENT": agent,
+            "FAKE_AGENT_IDENTITY": agent,
+            "FAKE_WORKTREE_PATH": str(self.workspace),
+            "THE_PILOT_OSC_TARGET": str(self.osc_target),
+            "THE_PILOT_POST_STOP_SETTLE_MS": "400",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def log_events(self, cid: str | None = None, name: str | None = None) -> list[dict]:
+        log_file = self.state / "pilot.log"
+        if not log_file.is_file():
+            return []
+        events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [item for item in events if (cid is None or item.get("cid") == cid) and (name is None or item.get("event") == name)]
+
+    def agy_stop_payload(self, cid: str, transcript: Path) -> dict:
+        return {"conversationId": cid, "transcriptPath": str(transcript), "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "workspacePaths": [str(self.workspace)]}
+
+    def run_hook_json(self, host: str, event: str, body: dict, env: dict[str, str | None]) -> subprocess.CompletedProcess:
+        args = ["hook", "--event", event] if host == "agy" else ["hook", "--host", host, "--event", event]
+        res = run_engine(self.root, self.gemini, self.state, *args, stdin=json.dumps(body, ensure_ascii=False), extra_env=env)
+        self.assertEqual(res.returncode, 0, f"{host}:{event}: {res.stderr}")
+        return res
+
+    def _run_capturing_detached(self, subcommand: str, env_extra: dict[str, str | None], fn) -> tuple[object, list[str]]:
+        command: list[str] = []
+        real_popen = subprocess.Popen
+
+        def defer_child(argv, **options):
+            if argv[2:3] == [subcommand]:
+                command.extend(argv[2:])
+                return None
+            return real_popen(argv, **options)
+
+        with mock.patch.dict(os.environ, engine_env(self.root, self.gemini, self.state, env_extra), clear=True), mock.patch.multiple(
+            runtime,
+            GEMINI_DIR=self.gemini,
+            PILOT_DIR=self.gemini / "config/the-pilot",
+            PROFILE_PATH=self.gemini / PROFILE_REL,
+            SCENES_DIR=self.gemini / SCENES_REL,
+            STATE_DIR=self.state,
+            LOG_PATH=self.state / "pilot.log",
+        ), mock.patch.object(subprocess, "Popen", side_effect=defer_child):
+            return fn(), command
+
+    def _capture_stop(self, subcommand: str, hook_payload: dict, *, host: str, env_extra: dict[str, str | None]) -> tuple[dict, str, list[str]]:
+        (result, frame), cmd = self._run_capturing_detached(subcommand, env_extra, lambda: runtime._evaluate_stop(hook_payload, host=host))
+        return result, frame, cmd
+
+    def _run_captured(self, cmd: list[str], env: dict[str, str | None]) -> subprocess.CompletedProcess:
+        argv = cmd.copy()
+        argv[argv.index("--parent-pid") + 1] = str(2 ** 30)
+        res = run_engine(self.root, self.gemini, self.state, *argv, extra_env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res
+
+    def test_agy_chat_auto_submit_confirm_delivery_and_timeout_without_osc_or_terminal_list(self) -> None:
+        """Failure means AGY Chat gate=auto fails to submit via orca agent send, fails transcript confirmation, or leaks terminal list / OSC 7501."""
+        for delivery_mode in ("admitted_queued", "admitted_submitted"):
+            cid, prompt = f"agy-chat-{delivery_mode}", f"推进 {delivery_mode} 阶段"
+            transcript = write_transcript(self.root, f"t-{cid}.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion(prompt)}])
+            env = self.chat_env(f"sess-{delivery_mode}", extra={"FAKE_CHAT_DELIVERY": delivery_mode, "FAKE_CHAT_REQUEST_ID": f"req-{delivery_mode}"})
+            result, frame, confirm_cmd = self._capture_stop("confirm-delivery", self.agy_stop_payload(cid, transcript), host="agy", env_extra=env)
+            self.assertEqual((result, frame, confirm_cmd[:1]), ({"decision": "allow"}, "", ["confirm-delivery"]))
+            self.assertEqual(confirm_cmd[confirm_cmd.index("--target-kind") + 1], "chat")
+            self.assertEqual(confirm_cmd[confirm_cmd.index("--terminal") + 1], f"orca_session_id:sess-{delivery_mode}")
+            self.assertEqual(confirm_cmd[confirm_cmd.index("--incarnation") + 1], "")
+
+            write_transcript(self.root, f"t-{cid}.jsonl", [{"type": "USER_INPUT", "content": prompt}], append=True)
+            self._run_captured(confirm_cmd, env)
+            events = self.log_events(cid, "auto_submitted")
+            self.assertEqual((len(events), events[0]["verified"], events[0]["request_id"]), (1, True, f"req-{delivery_mode}"))
+
+        cid_to = "agy-chat-timeout"
+        t_to = write_transcript(self.root, f"t-{cid_to}.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion("等待确认超时")}])
+        env_to = self.chat_env("sess-timeout", extra={"THE_PILOT_CONFIRM_TIMEOUT_MS": "50", "FAKE_CHAT_REQUEST_ID": "req-timeout"})
+        _, frame_to, confirm_to = self._capture_stop("confirm-delivery", self.agy_stop_payload(cid_to, t_to), host="agy", env_extra=env_to)
+        self.assertEqual(frame_to, "")
+        self._run_captured(confirm_to, env_to)
+        self.assertEqual(read_state(self.state, cid_to)["delivery_status"], "unknown")
+        self.assertEqual(self.log_events(cid_to, "auto_submit_unconfirmed")[0]["reason"], "turn_start_timeout")
+        self.assertEqual((terminal_list_calls(self.root), send_calls(self.root), len(agent_send_calls(self.root))), ([], [], 3))
+        self.assertFalse(self.osc_target.exists())
+
+    def test_agy_chat_prefill_unsupported_degrades_cleanly_for_confirm_pause_turn_cap_and_loop(self) -> None:
+        """Failure means AGY Chat non-auto-submit turns invoke agent show/send, lose candidates for ,1/,2, or break ,loop wave advancement."""
+        env = self.chat_env("sess-prefill")
+
+        # 1. gate=pause fast-path: zero agent show/send, candidates preserved, ,2 works.
+        cid_pause = "agy-chat-pause"
+        t_pause = write_transcript(self.root, f"t-{cid_pause}.jsonl", [{"type": "USER_INPUT", "content": "方案评审"}, {"type": "PLANNER_RESPONSE", "content": suggestion("执行主推方案", alt="执行备选方案", gate="pause")}])
+        self.run_hook_json("agy", "Stop", self.agy_stop_payload(cid_pause, t_pause), env)
+        self.assertEqual((agent_show_calls(self.root), agent_send_calls(self.root)), ([], []))
+        state = read_state(self.state, cid_pause)
+        self.assertEqual((state["delivery_status"], state["gate_action"], state["auto_submitted_text"], len(state["candidates"])), ("none", "pause", "", 2))
+        self.assertEqual(len(self.log_events(cid_pause, "chat_prefill_unsupported")), 1)
+        write_transcript(self.root, f"t-{cid_pause}.jsonl", [{"type": "USER_INPUT", "content": ",2"}], append=True)
+        pre_res = self.run_hook_json("agy", "PreInvocation", {"conversationId": cid_pause, "lastUserInput": ",2", "transcriptPath": str(t_pause), "workspacePaths": [str(self.workspace)]}, env)
+        self.assertIn("执行备选方案", json.loads(pre_res.stdout)["injectSteps"][0]["ephemeralMessage"])
+
+        # 2. consecutive turn cap reached -> fast-path chat_prefill_unsupported without agent show/send.
+        cid_cap = "agy-chat-cap"
+        cap_steps = [{"type": "USER_INPUT", "content": "继续"}, {"type": "PLANNER_RESPONSE", "content": suggestion("第9轮推进", gate="auto")}]
+        write_json(state_path(self.state, cid_cap), {"consecutive_auto_turns": 8, "current_user_turn_id": runtime.turn_user_identity(cap_steps)})
+        t_cap = write_transcript(self.root, f"t-{cid_cap}.jsonl", cap_steps)
+        self.run_hook_json("agy", "Stop", self.agy_stop_payload(cid_cap, t_cap), env)
+        self.assertEqual((agent_show_calls(self.root), agent_send_calls(self.root), len(self.log_events(cid_cap, "chat_prefill_unsupported"))), ([], [], 1))
+
+        # 3. _evaluate_stop lock-race downgrade: gate -> confirm during agent show degrades cleanly with zero agent send.
+        cid_race = "agy-chat-lock-race"
+        t_race = write_transcript(self.root, f"t-{cid_race}.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion("会被降级的指令", gate="auto")}])
+        switch_confirm = json.dumps([sys.executable, str(self.gemini / ENGINE_REL), "mode", "confirm"])
+        self.run_hook_json("agy", "Stop", self.agy_stop_payload(cid_race, t_race), self.chat_env("sess-prefill", extra={"FAKE_SHOW_MUTATION": switch_confirm}))
+        self.assertEqual((len(agent_show_calls(self.root)), agent_send_calls(self.root)), (1, []))
+        self.assertEqual((read_state(self.state, cid_race)["delivery_status"], read_state(self.state, cid_race).get("consecutive_auto_turns", 0), len(self.log_events(cid_race, "chat_prefill_unsupported"))), ("none", 0, 1))
+
+        # 4. confirm mode + ,loop loop_next preservation -> manual ,1 advances wave 1 -> wave 2.
+        cid_loop = "agy-chat-loop-confirm"
+        t_loop = write_transcript(self.root, f"t-{cid_loop}.jsonl", [{"type": "USER_INPUT", "content": ",loop 3 检查收敛"}])
+        self.run_hook_json("agy", "PreInvocation", {"conversationId": cid_loop, "lastUserInput": ",loop 3 检查收敛", "transcriptPath": str(t_loop), "workspacePaths": [str(self.workspace)]}, env)
+        loop_reply = '第一波完成。\n<!-- pilot: {"scene": "plan-and-orchestrate", "gate": "auto", "loop": "next", "1": "开启第二波全量复审"} -->'
+        write_transcript(self.root, f"t-{cid_loop}.jsonl", [{"type": "PLANNER_RESPONSE", "content": loop_reply}], append=True)
+        self.run_hook_json("agy", "Stop", self.agy_stop_payload(cid_loop, t_loop), env)
+        self.assertIs(read_state(self.state, cid_loop)["candidates"][0]["loop_next"], True)
+        write_transcript(self.root, f"t-{cid_loop}.jsonl", [{"type": "USER_INPUT", "content": ",1"}], append=True)
+        self.run_hook_json("agy", "PreInvocation", {"conversationId": cid_loop, "lastUserInput": ",1", "transcriptPath": str(t_loop), "workspacePaths": [str(self.workspace)]}, env)
+        self.assertEqual((read_state(self.state, cid_loop)["loop"]["wave"], agent_send_calls(self.root), terminal_list_calls(self.root)), (2, [], []))
+        self.assertFalse(self.osc_target.exists())
+
+    def test_codex_chat_auto_submit_deliver_and_fast_turn2_stay_on_chat_surface(self) -> None:
+        """Failure means Codex Chat deliver fails to send via agent send, replays mutation, leaves detached children, or misclassifies fast Turn 2 as terminal."""
+        cid, prompt1, prompt2 = "codex-chat-1", "执行 Codex Chat 第一步", "执行 Codex Chat 第二步"
+        env = self.chat_env("codex-sess-1", agent="codex", extra={"THE_PILOT_CONFIRM_TIMEOUT_MS": "30"})
+        rollout = write_transcript(self.root, "codex-chat-1.jsonl", [{"type": "session_meta", "payload": {"id": cid}}, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}])
+        self.run_hook_json("codex", "UserPromptSubmit", {"session_id": cid, "turn_id": "t1", "transcript_path": str(rollout), "cwd": str(self.workspace), "prompt": "开始"}, env)
+        write_transcript(
+            self.root, "codex-chat-1.jsonl",
+            [{"type": "event_msg", "payload": {"type": "user_message", "turn_id": "t1", "message": "开始"}}, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": suggestion(prompt1)}]}}],
+            append=True,
+        )
+        _, frame, deliver_cmd = self._capture_stop("deliver", {"session_id": cid, "turn_id": "t1", "transcript_path": str(rollout), "cwd": str(self.workspace)}, host="codex", env_extra=env)
+        self.assertEqual((frame, deliver_cmd[deliver_cmd.index("--target-kind") + 1], deliver_cmd[deliver_cmd.index("--terminal") + 1], deliver_cmd[deliver_cmd.index("--incarnation") + 1]), ("", "chat", "orca_session_id:codex-sess-1", ""))
+        self.assertIn("--enter", deliver_cmd)
+
+        # Complete Turn 1, then run Turn 1 deliver in-process so Turn 2's detached deliver is captured synchronously without inheriting FAKE_SEND_MUTATION.
+        write_transcript(self.root, "codex-chat-1.jsonl", [{"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}], append=True)
+        t2_records = [
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "turn_id": "t2", "message": prompt1}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": suggestion(prompt2)}]}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2"}},
+        ]
+        sentinel = self.root / "turn2-mutated"
+        mutation_script = self.root / "turn2_mutation.py"
+        mutation_script.write_text(
+            f"import json, subprocess, sys\nfrom pathlib import Path\n"
+            f"sentinel = Path({str(sentinel)!r})\nassert not sentinel.exists(), 'FAKE_SEND_MUTATION replayed'\nsentinel.write_text('1', encoding='utf-8')\n"
+            f"rollout, engine = Path({str(rollout)!r}), {str(self.gemini / ENGINE_REL)!r}\n"
+            f"body = {json.dumps({'session_id': cid, 'turn_id': 't2', 'transcript_path': str(rollout), 'cwd': str(self.workspace), 'prompt': prompt1}, ensure_ascii=False)!r}\n"
+            f"subprocess.run([sys.executable, engine, 'hook', '--host', 'codex', '--event', 'UserPromptSubmit'], input=body, text=True, check=True, stdout=subprocess.DEVNULL)\n"
+            f"with rollout.open('a', encoding='utf-8') as f:\n"
+            f"    f.writelines(json.dumps(r, ensure_ascii=False) + '\\n' for r in {json.dumps(t2_records, ensure_ascii=False)})\n",
+            encoding="utf-8",
+        )
+        deliver_cmd[deliver_cmd.index("--parent-pid") + 1] = str(2 ** 30)
+        rc, followup_cmd = self._run_capturing_detached(
+            "deliver",
+            self.chat_env("codex-sess-1", agent="codex", extra={"FAKE_SEND_MUTATION": json.dumps([sys.executable, str(mutation_script)])}),
+            lambda: runtime.command_deliver(runtime.build_parser().parse_args(deliver_cmd)),
+        )
+        self.assertEqual((rc, followup_cmd[:1], followup_cmd[followup_cmd.index("--target-kind") + 1], followup_cmd[followup_cmd.index("--terminal") + 1]), (0, ["deliver"], "chat", "orca_session_id:codex-sess-1"))
+
+        # Run Turn 2 deliver synchronously without FAKE_SEND_MUTATION and wait for full in-process settlement.
+        self._run_captured(followup_cmd, env)
+        self.assertEqual([text_argument(call) for call in agent_send_calls(self.root)], [prompt1, prompt2])
+        self.assertEqual(read_state(self.state, cid)["consecutive_auto_turns"], 2)
+        self.assertEqual((terminal_list_calls(self.root), send_calls(self.root)), ([], []))
+        self.assertFalse(self.osc_target.exists())
+
+    def test_codex_chat_prefill_unsupported_and_post_stop_policy_downgrade(self) -> None:
+        """Failure means Codex Chat pause/confirm or post-Stop policy downgrade still calls agent send or fails to roll back consecutive_auto_turns."""
+        env = self.chat_env("codex-sess-down", agent="codex")
+
+        def codex_rollout(cid: str, gate: str) -> Path:
+            return write_transcript(self.root, f"{cid}.jsonl", [
+                {"type": "session_meta", "payload": {"id": cid}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"type": "event_msg", "payload": {"type": "user_message", "turn_id": "t1", "message": "开始"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": suggestion("主推指令", alt="手动备选", gate=gate)}]}},
+            ])
+
+        r_pause = codex_rollout("codex-chat-pause", "pause")
+        self.run_hook_json("codex", "Stop", {"session_id": "codex-chat-pause", "turn_id": "t1", "transcript_path": str(r_pause), "cwd": str(self.workspace)}, env)
+        self.assertEqual((agent_show_calls(self.root), agent_send_calls(self.root), len(self.log_events("codex-chat-pause", "chat_prefill_unsupported")), len(read_state(self.state, "codex-chat-pause")["candidates"])), ([], [], 1, 2))
+
+        cid_down = "codex-chat-downgrade"
+        r_down = codex_rollout(cid_down, "auto")
+        _, _, deliver_cmd = self._capture_stop("deliver", {"session_id": cid_down, "turn_id": "t1", "transcript_path": str(r_down), "cwd": str(self.workspace)}, host="codex", env_extra=env)
+        self.assertEqual((read_state(self.state, cid_down)["consecutive_auto_turns"], read_state(self.state, cid_down)["delivery_status"]), (1, "pending"))
+
+        self.assertEqual(run_engine(self.root, self.gemini, self.state, "mode", "confirm").returncode, 0)
+        write_transcript(self.root, f"{cid_down}.jsonl", [{"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}], append=True)
+        self._run_captured(deliver_cmd, env)
+        settled = read_state(self.state, cid_down)
+        self.assertEqual((settled["delivery_status"], settled["consecutive_auto_turns"], settled["auto_submitted_text"], len(settled["candidates"])), ("none", 0, "", 2))
+        self.assertEqual(len(self.log_events(cid_down, "chat_prefill_unsupported")), 1)
+
+        r_conf = codex_rollout("codex-chat-confirm", "auto")
+        shows_before = len(agent_show_calls(self.root))
+        self.run_hook_json("codex", "Stop", {"session_id": "codex-chat-confirm", "turn_id": "t1", "transcript_path": str(r_conf), "cwd": str(self.workspace)}, env)
+        self.assertEqual((len(agent_show_calls(self.root)), agent_send_calls(self.root), terminal_list_calls(self.root), len(self.log_events("codex-chat-confirm", "chat_prefill_unsupported"))), (shows_before, [], [], 1))
+
+    def test_chat_fail_closed_isolation_never_falls_back_to_terminal_list(self) -> None:
+        """Failure means a missing, closed, mismatched, rejected, or invalid Chat session falls back to terminal list or fails to freeze/roll back."""
+        live_terminals = json.dumps([{"handle": "term_live_ws", "agentIdentity": "antigravity", "connected": True, "writable": True, "worktreePath": str(self.workspace), "incarnationId": "agy-live"}])
+
+        def run_stop_case(cid: str, extra_env: dict[str, str | None]) -> dict:
+            t = write_transcript(self.root, f"t-{cid}.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion(f"推进 {cid}", gate="auto")}])
+            self.run_hook_json("agy", "Stop", self.agy_stop_payload(cid, t), extra_env)
+            return read_state(self.state, cid)
+
+        st_missing = run_stop_case("chat-missing-id", self.chat_env("", extra={"ORCA_AGENT_SESSION_ID": None, "FAKE_TERMINALS_JSON": live_terminals}))
+        self.assertEqual((st_missing["delivery_status"], len(st_missing["candidates"]), len(self.log_events("chat-missing-id", "auto_submit_no_chat")), len(self.log_events(None, "chat_binding_missing"))), ("none", 1, 1, 1))
+
+        st_closed = run_stop_case("chat-closed", self.chat_env("sess-closed", extra={"FAKE_TERMINALS_JSON": live_terminals, "FAKE_CHAT_SHOW_JSON": json.dumps({"ok": True, "result": {"orcaSessionId": "sess-closed", "kind": "chat", "places": []}})}))
+        self.assertEqual((st_closed["delivery_status"], len(self.log_events("chat-closed", "auto_submit_no_chat"))), ("none", 1))
+
+        st_mismatch = run_stop_case("chat-mismatch", self.chat_env("sess-mismatch", agent="codex", extra={"FAKE_TERMINALS_JSON": live_terminals}))
+        self.assertEqual((st_mismatch["delivery_status"], len(self.log_events("chat-mismatch", "auto_submit_no_chat")), len(self.log_events(None, "chat_binding_mismatch"))), ("none", 1, 1))
+
+        st_rej = run_stop_case("chat-rejected", self.chat_env("sess-rej", extra={"FAKE_TERMINALS_JSON": live_terminals, "FAKE_CHAT_SEND_RESULT": "agent_unknown"}))
+        self.assertEqual((st_rej["delivery_status"], st_rej["consecutive_auto_turns"], self.log_events(None, "send_rejected")[-1]["error_code"]), ("rejected", 0, "agent_unknown"))
+
+        st_inv = run_stop_case("chat-invalid", self.chat_env("sess-inv", extra={"FAKE_TERMINALS_JSON": live_terminals, "FAKE_CHAT_SEND_RESULT": "invalid"}))
+        self.assertEqual((st_inv["delivery_status"], len(self.log_events("chat-invalid", "auto_submit_unknown"))), ("unknown", 1))
+        self.assertEqual((terminal_list_calls(self.root), send_calls(self.root)), ([], []))
+        self.assertFalse(self.osc_target.exists())
+        with self.assertRaises(ValueError):
+            runtime._start_delivery_send("chat", "orca_session_id:s1", "draft", enter=False)
+
+    def test_orca_cli_command_precedence_leading_dash_prompt_and_chat_osc_suppression(self) -> None:
+        """Failure means ORCA_CLI_COMMAND is bypassed, leading-dash prompts break argv parsing, or AGY Chat (including announce-boot) emits PTY OSC 7501 bytes."""
+        spaced_dir = self.root / "Orca App" / "bin"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        custom_orca = spaced_dir / "orca"
+        custom_orca.write_text(self.orca_path.read_text(encoding="utf-8"), encoding="utf-8")
+        custom_orca.chmod(0o755)
+        with mock.patch.dict(os.environ, {"ORCA_CLI_COMMAND": str(custom_orca)}, clear=True):
+            self.assertEqual(runtime.orca_binary(), str(custom_orca))
+
+        dash_prompt = "-n --text=injected 继续执行"
+        t_dash = write_transcript(self.root, "t-dash.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion(dash_prompt, gate="auto")}])
+        env = self.chat_env("orca_session_id:sess-dash", extra={"ORCA_CLI_COMMAND": str(custom_orca)})
+        _, frame, confirm_cmd = self._capture_stop("confirm-delivery", self.agy_stop_payload("chat-dash-prompt", t_dash), host="agy", env_extra=env)
+        self.assertEqual((frame, confirm_cmd[:1]), ("", ["confirm-delivery"]))
+        self.assertEqual(agent_send_calls(self.root)[-1], ["agent", "send", "--id", "orca_session_id:sess-dash", "--text", dash_prompt, "--json"])
+
+        missing_orca = str(self.root / "missing-orca-bin")
+        with mock.patch.dict(os.environ, {"ORCA_CLI_COMMAND": missing_orca, "PATH": str(self.root / "bin")}, clear=True):
+            self.assertEqual(runtime.orca_binary(), missing_orca)
+        shows_before = len(agent_show_calls(self.root))
+        t_mb = write_transcript(self.root, "t-mb.jsonl", [{"type": "USER_INPUT", "content": "开始"}, {"type": "PLANNER_RESPONSE", "content": suggestion("不应回退 PATH", gate="auto")}])
+        self.run_hook_json("agy", "Stop", self.agy_stop_payload("chat-missing-bin", t_mb), self.chat_env("sess-mb", extra={"ORCA_CLI_COMMAND": missing_orca}))
+        self.assertEqual((len(agent_show_calls(self.root)), len(self.log_events("chat-missing-bin", "auto_submit_no_chat"))), (shows_before, 1))
+
+        # Complete OSC 7501 suppression across ALL AGY hooks AND announce-boot in Chat mode even with THE_PILOT_OSC_TARGET set.
+        for event, body in (
+            ("SessionStart", {"conversationId": "chat-osc", "lastUserInput": "hi"}),
+            ("PreInvocation", {"conversationId": "chat-osc", "lastUserInput": "hi", "transcriptPath": str(t_dash), "workspacePaths": [str(self.workspace)]}),
+            ("PreToolUse", {"toolCall": {"name": "ask_question"}}),
+            ("PostToolUse", {"toolCall": {"name": "ask_question"}}),
+            ("Stop", {"conversationId": "chat-osc", "error": "boom", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}),
+        ):
+            self.run_hook_json("agy", event, body, env)
+        for boot_args in (["initial prompt"], ["--resume", "conv-1"]):
+            boot_res = run_engine(self.root, self.gemini, self.state, "announce-boot", "--", *boot_args, extra_env=env)
+            self.assertEqual((boot_res.returncode, boot_res.stdout), (0, ""))
+        self.assertFalse(self.osc_target.exists())
+
+        with mock.patch.dict(os.environ, {"ORCA_STRUCTURED_SESSION": "1", "ORCA_PANE_KEY": "pane-1"}, clear=True):
+            self.assertFalse(runtime._uses_orca_pane())
+            self.assertTrue(runtime._is_structured_chat_env())
+            self.assertFalse(runtime._is_structured_chat_env("term_explicit"))
+        with mock.patch.dict(os.environ, {"ORCA_STRUCTURED_SESSION": "1", "ORCA_TERMINAL_HANDLE": "term_env"}, clear=True):
+            self.assertFalse(runtime._is_structured_chat_env())
 
 
 if __name__ == "__main__":

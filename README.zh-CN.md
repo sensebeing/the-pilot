@@ -122,7 +122,7 @@ flowchart TD
 
 1. **未答提问转录核验**：每次 `Stop` 事件触发时，`runtime.py` 会读取会话转录（AGY `transcript.jsonl` + `transcript_full.jsonl` 补齐，或 Codex `rollout-*.jsonl` 规范投影），确认当前回合所有 `ask_question`、`AskUserQuestion`、`request_user_input`、`request_user_input_async` 均已落定，否则绝不执行预填或自动回车。
 2. **零正则 JSON 标签扫描**：使用识别字符串引号状态的扫描器提取末尾 `<!-- pilot: ... -->` 并调用 `json.loads`。标签缺失、重复或格式非法时一律按暂停处理。
-3. **文件锁幂等投递**：向 Orca 终端发送按键前，先在 `fcntl` 排他锁下记录 `pending` 投递预留状态。若 `orca terminal send` 超时或状态不明，自动冻结后续自动回车（直到用户手动输入或执行 `,pilot recover`），防止重复发送。
+3. **文件锁幂等投递（支持 Orca 终端与 Agent Chat 模式）**：向 Orca 投递前先在 `fcntl` 排他锁下记录 `pending` 预留状态——终端面板调用 `orca terminal send`，Orca Agent Chat 会话（`ORCA_STRUCTURED_SESSION=1` / `ORCA_AGENT_SESSION_ID`）在 Antigravity 与 Codex 下均验证实时会话并调用 `orca agent send` 自动推进 `gate=auto`（严格隔离，绝不回退 `orca terminal list` 或写入 PTY OSC 7501 帧）。因 Orca CLI 暂无 Chat 输入框预填草稿接口，`confirm`、`gate=pause` 或触及连续轮数上限时会显式降级并记录 `chat_prefill_unsupported`，同时保留 `,1`/`,2`/`,3` 候选供手动触发。若投递超时或状态不明，自动冻结后续自动回车（直到用户手动输入或执行 `,pilot recover`），防止重复发送。
 
 ---
 
