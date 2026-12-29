@@ -1388,17 +1388,17 @@ class CompilerTest(unittest.TestCase):
                 for field_value in contract.values():
                     self.assertNotIn(forbidden, field_value.lower())
 
-        # 1. Cross-module parallel read-only diagnosis probes.
+        # 1. Cross-module parallel read-only diagnosis probes (evidence-only acceptance).
         for phrase in (
             "纯文档/只读/跨模块探针用 `--setup skip`",
-            "跨模块/复杂定位并发派 2–4 个只读探针（按证据面切片，禁单线程串行翻 30+ 文件）",
+            "跨模块/复杂定位并发派 2–4 个只读探针（按证据面切片，只交取证结论不改代码/单测，禁单线程串行翻 30+ 文件）",
         ):
             self.assertIn(phrase, orch_section)
             self.assertIn(phrase, bundle.gemini_block)
         self.assertIn("跨模块定位并发派 2–4 只读探针", plan)
-        self.assertIn("`--setup skip` 按证据面切片，禁串行翻 30+ 文件", plan)
+        self.assertIn("`--setup skip` 按证据面切片、只取证不改代码，禁串行翻 30+ 文件", plan)
         self.assertIn(
-            "跨模块/复杂定位并发派发 2–4 个只读探针",
+            "跨模块/复杂定位并发派发 2–4 个只读探针（--setup skip，按证据面切片，只交取证结论不改代码/单测",
             PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
         )
 
@@ -1416,19 +1416,19 @@ class CompilerTest(unittest.TestCase):
             PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
         )
 
-        # 3. Pre-Mortem regression test counterexamples + pipeline overlap.
+        # 3. Pre-Mortem regression test counterexamples (scoped to implementation/rework) + pipeline overlap.
         for phrase in (
-            "3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工）",
+            "实施/整改 Spec 附 3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工）",
             "重型构建/集成测试可与只读 `guard review` 并行",
             "Wave 1 合入 `main` 进部署/E2E 时，立即基于新 `main` SHA 拉起 Wave 2",
         ):
             self.assertIn(phrase, orch_section)
             self.assertIn(phrase, bundle.gemini_block)
-        self.assertIn("Spec 附 3–5 条 Pre-Mortem 必过反例写进单测", plan)
+        self.assertIn("实施/整改 Spec 附 3–5 条 Pre-Mortem 必过反例写进单测", plan)
         self.assertIn("重型构建/集成测试可与只读 `guard review` 并行", delivery)
         self.assertIn("Wave 1 合入 `main` 进部署/E2E 时立即基于新 `main` 拉起 Wave 2", delivery)
         self.assertIn(
-            "必过反例（Pre-Mortem）写进回归单测才算完工",
+            "实施/整改派工 Spec 必附 3–5 条关键并发/幂等/失败/边界必过反例（Pre-Mortem）写进回归单测才算完工",
             PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"],
         )
         self.assertIn(

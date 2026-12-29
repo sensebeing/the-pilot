@@ -210,13 +210,13 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 1. **职责分离**：
    - **Tier-1 主会话（Coordinator，无 Task/Dispatch ID）**：{tier1_clause}{HARNESS_ORCHESTRATION_SENTENCE}。
    - **Tier-2 子会话（Dispatched Worker，有 live Task/Dispatch ID）**：除极简单改动，实施交 Orca worker。独立分支完成修改、定向测试与秒级本地静态门禁后报 `worker_done`，待主会话零基复审；通过后由 worker 执行模型级 `guard review`、仓库原子合入流程与长构建/部署/探测等待，再 `worker_done` 唤醒。禁止嵌套派工。
-2. **Orca 编排（执行器优先级：{priority}）**：禁 `invoke_subagent`/裸终端。先 `orca status --json` 再 `orca orchestration run-create --objective "<目标>" --json`。{executor}。按复杂度分层选型：复杂架构与并发状态机用主力强模型，纯取证探针、文档同步、部署观测与机械补测优先轻量快模型或确定性脚本。Spec 含目标/契约/文件/边界/验收、Anchor 0、最简模型与 3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工），载明「未经主会话 Review 不得合入或推送 `main`」。
+2. **Orca 编排（执行器优先级：{priority}）**：禁 `invoke_subagent`/裸终端。先 `orca status --json` 再 `orca orchestration run-create --objective "<目标>" --json`。{executor}。按复杂度分层选型：复杂架构与并发状态机用主力强模型，纯取证探针、文档同步、部署观测与机械补测优先轻量快模型或确定性脚本。Spec 含目标/契约/文件/边界/验收、Anchor 0、最简模型，实施/整改 Spec 附 3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工），载明「未经主会话 Review 不得合入或推送 `main`」。
 3. **工作区层级与并行**：
    - 同工作区 `worker-start --spec "<任务契约>" --worktree current {primary} --json`（{secondary_hint}或 `task-create` 后带 `--task <task_id>`）。
    - 同仓子工作区 `worker-start --spec "<任务契约>" --worktree new-child --name <name> {primary} --setup run --json`（{secondary_hint}`orca worktree create` 预建须 `--parent-worktree active` 或 `path:<当前路径>`）。
    - 跨仓回传 `worker-start --spec "<任务契约>" --worktree new-child --repo path:<目标仓库根> --name <name> {primary} --setup run --json`，`worker_done` 唤醒主会话。
    - 禁 `new-top-level`/`--no-parent`（长期 Tier-1 除外，须绑 Dealer/`send`）。单段契约用 `--spec "<任务契约>"` 一轮发出；多段才用 `--spec-file <路径>`（与最终只读核查同轮写入，不单独起草）。
-   - 纯文档/只读/跨模块探针用 `--setup skip`：跨模块/复杂定位并发派 2–4 个只读探针（按证据面切片，禁单线程串行翻 30+ 文件）；跨服务/跨端大特性先落 ≤10 文件共享契约/Schema PR 至 `main`，再基于新 `origin/main` 并行拉起 2–4 个隔离 `new-child` 按模块实施（每片 ≤25 生产文件）。
+   - 纯文档/只读/跨模块探针用 `--setup skip`：跨模块/复杂定位并发派 2–4 个只读探针（按证据面切片，只交取证结论不改代码/单测，禁单线程串行翻 30+ 文件）；跨服务/跨端大特性先落 ≤10 文件共享契约/Schema PR 至 `main`，再基于新 `origin/main` 并行拉起 2–4 个隔离 `new-child` 按模块实施（每片 ≤25 生产文件）。
 4. **交互与验收**：
    - `worker-start`/`reply`/`send` 后以 `scene=NONE` 等 Orca 原生唤醒（禁 `--wait`/`manage_task`/`shell sleep`）；唤醒后 `orca orchestration check --environment local --json`（自动标记已处理），用 `reply --id <msg_id>`/`send`：单段正文用 `--body "<正文>"` 一轮发出；多段才用 `--body-file <路径>`（同轮写入）。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
