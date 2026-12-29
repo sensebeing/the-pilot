@@ -24,8 +24,12 @@ To register the skill globally across coding agents, run
    guardrail, and shortcut automations (`custom_entry`, `custom_comma`,
    `deliver_strategy`, or `.pilot/project.json` overlay updates) from that
    evidence. Ask about the four dimensions, keeping an existing profile as the
-   starting point: orchestration coordinator (`agy|codex|both`)/worker/review priorities; pilot mode/turn
-   limit; enabled scenes/delivery policy/guardrails;
+   starting point: orchestration coordinator (`agy|codex|both`)/worker/review
+   priorities and optional per-agent default/fast worker models
+   (`--worker-model AGENT=MODEL[:EFFORT]` / `--worker-model AGENT:fast=MODEL[:EFFORT]`,
+   e.g. `agy=gemini-4-neon-high`, `agy:fast=gemini-helium-high`,
+   `codex:fast=gpt-6.2-sol:medium`, `claude:fast=claude-haiku-4-5`); pilot
+   mode/turn limit; enabled scenes/delivery policy/guardrails;
    entry shortcuts/custom commands/template overrides. Present a recommended
    option first. Do not assume permission to send mail or deploy production.
 3. Apply the confirmed preferences with `pilot apply --preset recommended

@@ -28,7 +28,13 @@ from typing import Any
 from . import compiler as profile_compiler
 from . import packaging
 from .distill import DEFAULT_DAYS, DEFAULT_MAX_SESSIONS, distill_chat_history
-from .assets.runtime import append_log_event, canonical_worker_model_keys, normalize_worker_effort
+from .assets.runtime import (
+    WORKER_AGENT_ORDER,
+    append_log_event,
+    canonical_worker_model_keys,
+    normalize_worker_agent,
+    normalize_worker_effort,
+)
 from .profile import (
     has_shortcut_override_aliases,
     migrate_installed_shortcut_overrides,
@@ -197,8 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply_parser.add_argument("--worker-agents")
     apply_parser.add_argument(
-        "--worker-model", dest="worker_models", action="append", metavar="AGENT=MODEL[:EFFORT]",
-        help="配置执行器模型，可重复指定。使用 AGENT= 或 AGENT=none 清除覆盖。",
+        "--worker-model", dest="worker_models", action="append", metavar="AGENT[:fast]=MODEL[:EFFORT]",
+        help="配置执行器默认或快模型（AGENT=MODEL[:EFFORT] 或 AGENT:fast=MODEL[:EFFORT]），可重复指定。使用 = 或 =none 清除对应槽位。",
     )
     apply_parser.add_argument("--review-agents")
     apply_parser.add_argument("--scenes")
@@ -1676,7 +1682,12 @@ def overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
     if args.worker_models:
         orchestration = overrides.setdefault("orchestration", {})
         models = canonical_worker_model_keys(orchestration.get("worker_models"))
-        models.update(parse_worker_model_overrides(args.worker_models))
+        for agent, spec in parse_worker_model_overrides(args.worker_models).items():
+            existing = models.get(agent)
+            if isinstance(existing, dict) and isinstance(spec, dict):
+                models[agent] = {**existing, **spec}
+            else:
+                models[agent] = spec
         orchestration["worker_models"] = models
     if args.review_agents is not None:
         overrides.setdefault("orchestration", {})["review_agents"] = split_list(args.review_agents)
@@ -1697,21 +1708,46 @@ def overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_worker_model_overrides(values: list[str]) -> dict[str, Any]:
     models: dict[str, Any] = {}
+    seen_tiers: set[tuple[str, str]] = set()
     for value in values:
-        agent, equals, spec = value.partition("=")
-        if not equals or not agent:
-            raise SetupError(f"--worker-model 必须是 AGENT=MODEL[:EFFORT]，实际为 {value!r}")
-        if agent in models:
-            raise SetupError(f"--worker-model 重复指定执行器 {agent!r}")
+        target, equals, spec = value.partition("=")
+        if not equals or not target:
+            raise SetupError(f"--worker-model 必须是 AGENT[:fast]=MODEL[:EFFORT]，实际为 {value!r}")
+        if ":" in target:
+            raw_agent, _, raw_tier = target.partition(":")
+            tier = raw_tier.lower()
+            if not raw_agent or tier != "fast":
+                raise SetupError(f"--worker-model 不支持的模型档位 {target!r}（仅支持默认或 :fast）")
+        else:
+            raw_agent, tier = target, "default"
+        agent = normalize_worker_agent(raw_agent)
+        if agent is None or agent not in WORKER_AGENT_ORDER:
+            raise SetupError(f"orchestration.worker_models 含未知执行器 {raw_agent!r}")
+        if (agent, tier) in seen_tiers:
+            raise SetupError(f"--worker-model 重复指定执行器 {agent!r} 的 {tier} 档位")
+        seen_tiers.add((agent, tier))
         if spec in {"", "none"}:
-            models[agent] = None
+            if tier == "default":
+                if agent in models:
+                    raise SetupError(f"--worker-model 不能同时清空 {agent!r} 并配置其 fast 档位")
+                models[agent] = None
+            else:
+                if agent in models and models[agent] is None:
+                    raise SetupError(f"--worker-model 不能同时清空 {agent!r} 并配置其 fast 档位")
+                models.setdefault(agent, {})["fast"] = None
             continue
+        if agent in models and models[agent] is None:
+            raise SetupError(f"--worker-model 不能同时清空 {agent!r} 并配置其 fast 档位")
         model, colon, effort = spec.rpartition(":")
-        models[agent] = {
+        slot = {
             "model": model if colon else spec,
-            "effort": normalize_worker_effort(effort, f"--worker-model {agent} effort") if colon else None,
+            "effort": normalize_worker_effort(effort, f"--worker-model {target} effort") if colon else None,
         }
-    return canonical_worker_model_keys(models)
+        if tier == "default":
+            models.setdefault(agent, {}).update(slot)
+        else:
+            models.setdefault(agent, {})["fast"] = slot
+    return models
 
 
 def read_profile_argument(raw: str) -> dict[str, Any]:
