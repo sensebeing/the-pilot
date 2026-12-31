@@ -1344,8 +1344,9 @@ class CompilerTest(unittest.TestCase):
 
     def test_first_principles_pre_gate_and_dual_anchor_review_contracts(self) -> None:
         # Failure means planning or post-implementation review stopped
-        # enforcing goals/non-goals, repeat-fix B-class escalation,
-        # adapter/volume bloat blocking, project neutrality, or byte budgets.
+        # enforcing goals/non-goals, scoped repeat-fix A/B routing,
+        # structural-simplicity blocking, positive Tech Lead autonomy vs
+        # user-decision boundaries, project neutrality, or byte budgets.
         profile = resolve_user_profile(self.base, preset="recommended")
         bundle = profile_compiler.compile_bundle(profile)
         pilot_section = profile_compiler.render_pilot_section(profile, 4)
@@ -1365,9 +1366,16 @@ class CompilerTest(unittest.TestCase):
             "产品/业务目标与架构规则真源",
             "≥2 次",
             "旧范式失效",
-            "最小止血 vs 范式根治",
+            "当前模块与授权内直接根治按 A 类收敛",
+            "需跨边界重构或产品取舍升 B 类",
+            "故障/反馈/告警需突破授权做跨边界重构或涉「止血 vs 范式根治」排期/产品取舍，升 B 类",
         ):
             self.assertIn(phrase, pilot_section)
+        for retired_phrase in (
+            "复发（≥2 次）或旧范式失效升 B 类",
+            "最小止血 vs 范式根治",
+        ):
+            self.assertNotIn(retired_phrase, pilot_section)
 
         for phrase in (
             "第一性原理前置门",
@@ -1375,6 +1383,7 @@ class CompilerTest(unittest.TestCase):
             "半年后模型能稳定处理则删",
             "先质疑前提与可删存量或照搬旧范式",
             "反向证伪尝试删减新增实体/状态机/适配层/配置",
+            "锁定架构不变量、外部契约与退场目标",
             "无实测依据的次级优化",
             "核对目标/非目标与复发史",
             "审视需求形态与旧范式",
@@ -1385,17 +1394,26 @@ class CompilerTest(unittest.TestCase):
             "失败反例回归单测",
         ):
             self.assertIn(phrase, plan)
+        for retired_phrase in (
+            "冻结蓝图与预算",
+            "止血/范式取舍调",
+            "复发定止血或替换",
+            "反复修补先确认止血或根治",
+        ):
+            self.assertNotIn(retired_phrase, plan)
         self.assertLess(
             plan.index("先质疑前提与可删存量或照搬旧范式"),
             plan.index("反向证伪尝试删减新增实体/状态机/适配层/配置"),
         )
         self.assertIn("第一性原理", str(plan_meta["fallback_prompt"]))
         self.assertIn("可删存量或照搬旧范式", str(plan_meta["fallback_prompt"]))
+        self.assertIn("复发问题授权内直接根治、跨边界取舍升 B 类", str(plan_meta["fallback_prompt"]))
         self.assertIn("确保达到设计目标、最简架构设计要求、工程质量要求", str(plan_meta["fallback_prompt"]))
 
         for phrase in (
             "产品目标/非目标及架构简化真源",
-            "代码/过渡适配层超预算",
+            "对照 Anchor 0 架构不变量、退场目标与 `main`（拒绝未经授权的架构降级或退场取消）",
+            "过度设计与冗余过渡适配层",
             "适配层超过核心底座",
             "复制旧协议模拟/重复投影",
             "无合同预支列/枚举/状态机",
@@ -1409,11 +1427,19 @@ class CompilerTest(unittest.TestCase):
             "双锚点（目标/非目标+Anchor 0）",
         ):
             self.assertIn(phrase, review)
-        self.assertNotIn("须路由独立 `architecture-re-review`", review)
+        for retired_phrase in (
+            "须路由独立 `architecture-re-review`",
+            "预算放宽",
+            "代码/过渡适配层超预算",
+        ):
+            self.assertNotIn(retired_phrase, review)
         self.assertIn("双锚点", str(review_meta["fallback_prompt"]))
         self.assertIn("确保达到最简架构与工程质量要求", str(review_meta["fallback_prompt"]))
 
         for phrase in (
+            "主会话守住架构不变量、外部契约与退场目标",
+            "自主裁决实施/复审工程调整（修补审查缺陷、代码级约束、微调文件与体量）",
+            "涉产品取舍、架构不变量降级（新增表/状态机/双轨、取消退役项）或外部/安全边界变更时，调 `ask_question` 请用户拍板",
             "architecture-re-review",
             "禁未经复审与独立审查直接放行合入",
             "确定性 `gate=auto` 派发",
@@ -1425,8 +1451,13 @@ class CompilerTest(unittest.TestCase):
             "（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）",
         ):
             self.assertIn(phrase, orch_section)
-        self.assertNotIn("过渡适配层未超预算或复制旧协议模拟", orch_section)
-        self.assertNotIn("重量与故障/协作修复须路由独立复审回合", orch_section)
+        for retired_phrase in (
+            "严禁主/子会话擅自改写已审定蓝图或调松门禁指标",
+            "遇到新的物理约束，须由主会话调",
+            "过渡适配层未超预算或复制旧协议模拟",
+            "重量与故障/协作修复须路由独立复审回合",
+        ):
+            self.assertNotIn(retired_phrase, orch_section)
 
         # Verify orchestration-only blocks (e.g., ~/.claude/CLAUDE.md) keep the
         # enabled-the-guard and matching review_agents qualification even when
@@ -1513,6 +1544,18 @@ class CompilerTest(unittest.TestCase):
         codex_both = profile_compiler.merge_codex_agents_md("", both_bundle.gemini_block)
         self.assertEqual(codex_both.count("## 自定义质量底线"), 1)
         self.assertLessEqual(len(codex_both.encode("utf-8")), 19_400)
+        # Pre-Mortem regression: Codex host output must adapt every question
+        # tool mention in both orchestration and Turn Pilot sections with zero
+        # literal `ask_question` leaks.
+        self.assertNotIn("ask_question", codex_both)
+        self.assertIn(
+            "调 `request_user_input` / `request_user_input_async` 请用户拍板",
+            codex_both,
+        )
+        self.assertIn(
+            "同步澄清直接调 `request_user_input` / `request_user_input_async`",
+            codex_both,
+        )
         self.assertLess(
             codex_both.index("Codex 异步选单保活"),
             codex_both.index("## 自定义质量底线"),

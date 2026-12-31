@@ -221,7 +221,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
    - `worker-start`/`reply`/`send` 后 `scene=NONE` 等 Orca 原生唤醒（禁 `--wait`/`manage_task`/`shell sleep`）；唤醒跑 `orca orchestration check --environment local --json`（自动标记已处理），`reply --id <msg_id>`/`send` 单段正文用 `--body "<正文>"` 一轮发出，多段才用 `--body-file <路径>`（同轮写入）。
    - 主会话并行批量执行只读核查；查 diff 先 `git diff --stat` 再按 `-- <paths>` 限定，禁用整分支无界 `git show`/`git diff`；Orca 查询用有界选择器（`--terminal-state reclaimable`、`--worktree path:<路径>`）；多行 Python 用 `uv run --project ...`/`.py`，禁嵌套引号 `python3 -c`；不挂后台 `guard review`、测试套件/构建轮询。
    - `worker_done` 后主会话须对照业务目标与 Anchor 0 蓝图，核查真实 diff 与改动后模块全貌，按 `architecture-re-review` 完成重读起点、盘点现状、零基对账（禁未经复审与独立审查直接放行合入）；确定性 `gate=auto` 派发（审查/整改/落地）同回合直发并 `scene=NONE` 挂起。独立架构审查按 **`{review_priority}`** 先审范式与可删减面：非重量级仅在启用 `the-guard` 且引擎满足 `{review_priority}` 时以 `guard review` 代独立审查并复用 `GO` 回执，否则按 `{review_priority}` 独立审查；整改轮默认增量禁用 `--force`（文档/方案阶段在当前主会话内完成，不拉起单独审查子会话）。
-   - 快测绿灯提交后，重型构建/集成测试可与只读 `guard review` 并行；Wave 1 合入 `main` 进部署/E2E 时，立即基于新 `main` SHA 拉起 Wave 2。整改/合入用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json`（续跑加 `--terminal <handle>`）；结算后 `worker-release`，确认 `reclaimable` 清零再清工作区与分支。"""
+   - 快测提交后，重型构建/集成测试可与只读 `guard review` 并行；Wave 1 合入 `main` 进部署/E2E 时，立即基于新 `main` SHA 拉起 Wave 2。整改/合入用 `orca orchestration send --environment local --to dispatch:<dispatch_id> --subject "<主题>" --body-file <路径> --json`（续跑加 `--terminal <handle>`）；结算后 `worker-release`，`reclaimable` 清零再清工作区与分支。"""
 
 
 def render_orchestration_block(profile: dict[str, Any]) -> str:
@@ -499,7 +499,7 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
     if scene_count:
         routing = (
             f"按下方 {scene_count} 场景路由（待外部/结案 `scene=NONE`），"
-            "贴合上下文不重复已完成动作。"
+            "不重复已完成动作。"
         )
     else:
         routing = (
@@ -521,10 +521,10 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
 仅**主会话**生效。真源 `profile.json`（`,mode status|gate|confirm|off`，`gate` 上限 {max_turns} 轮），裁决意图、场景与 `gate`：
 
 1. **任务性质二分类**：
-   - **前置铁律**：读产品/业务目标与架构规则真源、近 7~14 天修复史与拓扑，定唯一 owner 根治，禁叠黑白名单/重试/补丁；复发（≥2 次）或旧范式失效升 B 类评估替换/删减。
+   - **前置铁律**：读产品/业务目标与架构规则真源、近 7~14 天修复史与拓扑，定唯一 owner 根治，禁叠黑白名单/重试/补丁；复发（≥2 次）或旧范式失效，当前模块与授权内直接根治按 A 类收敛，需跨边界重构或产品取舍升 B 类。
    - **A 类（确定性收敛）**：边界由契约/门禁/事实/授权唯一决定，不改变未获授权的安全门禁或跨模块/外部合同边界。`gate=auto` 按体量推进（轻量局部修复定位后同轮完成方案与自审定稿，重量改动分步完成方案与复审，均不得跳过方案设计或方案复审）。
-   - **B 类（方案/裁决）**：0→1 新机制、产品取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界；故障/反馈/告警暴露旧范式失效、假约束或「最小止血 vs 范式根治」即升 B 类。主动澄清背景、利弊对比、不变量与推荐理由（最简置首 `(Recommended)`），同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进（prod 发布与未授权 E2E 除外）。
-   - **简化边界**：历史合同不豁免最简架构，明示不变量后按 A/B 推进。
+   - **B 类（方案/裁决）**：0→1 新机制、产品取舍，或未经确认改变安全门禁、内部跨模块/外部合同及状态机边界；故障/反馈/告警需突破授权做跨边界重构或涉「止血 vs 范式根治」排期/产品取舍，升 B 类。主动澄清背景、利弊对比、不变量与推荐理由（最简置首 `(Recommended)`），同步澄清直接调 `ask_question`（同一步不写标签，禁止停在悬空 `：`），异步`提问未答`输出 `scene=NONE`；B 类方案/裁决未确认标 `gate=pause`，已确认边界内 `gate=auto` 单步递进（prod 发布与未授权 E2E 除外）。
+   - **简化边界**：历史合同不豁免最简架构，明示不变量按 A/B 推进。
 2. **场景（`scenes/*.md`）**：{routing}
 3. **输出**：列 `- **,1（主推）**：<主推>`，可选 `,2`/`,3`。
    - 末行 JSON：`<!-- pilot: {{"scene":"<场景>","gate":"auto|pause","1":"<主推>","2":"<备选>"}} -->`（无备选省 "2"；`gate=auto` 限 A/已确认 B）。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾；暂停按 `,1`/`,2` 触发。
