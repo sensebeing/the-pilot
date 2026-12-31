@@ -440,9 +440,9 @@ class ProjectTest(unittest.TestCase):
         scenes = self.gemini / "config/the-pilot/scenes"
         required_clauses = {
             gemini_path: (
-                "主会话守住架构不变量、外部契约与退场目标",
-                "自主裁决实施/复审工程调整",
-                "涉产品取舍、架构不变量降级（新增表/状态机/双轨、取消退役项）或外部/安全边界变更时，调 `ask_question` 请用户拍板",
+                "主会话守住架构不变量、绑定硬门禁、外部契约与退场目标",
+                "自主裁决实施/复审工程调整（修补审查缺陷、代码级约束、非门禁文件与体量微调）",
+                "涉产品取舍、架构降级（新增表/状态机/双轨、取消退役项）、放宽硬门禁或外部/安全边界变更时，调 `ask_question` 请用户拍板",
                 "当前模块与授权内直接根治按 A 类收敛，需跨边界重构或产品取舍升 B 类",
             ),
             scenes / "01-plan-and-orchestrate.md": (
@@ -453,13 +453,13 @@ class ProjectTest(unittest.TestCase):
                 "权威实体关系、唯一生命周期状态机与目标控制循环/泳道",
                 "父表前缀列与次级状态列",
                 "只剪外围附表",
-                "锁定架构不变量、外部契约与退场目标",
+                "锁定架构不变量、绑定硬门禁、外部契约与退场目标",
                 "涵盖退场项和本轮交付范围",
             ),
             scenes / "02-architecture-re-review.md": (
-                "对照 Anchor 0 架构不变量、退场目标与 `main`",
-                "拒绝未经授权的架构降级或退场取消",
-                "过度设计与冗余过渡适配层",
+                "对照 Anchor 0 架构不变量、绑定硬门禁、退场目标与 `main`",
+                "拒绝未经授权的架构降级、退场取消或放宽硬门禁",
+                "超绑定预算、过度设计与冗余过渡适配层",
                 "父表列数或次级状态列增加",
                 "AST 语句、状态枚举、控制循环与泳道未收敛",
             ),
@@ -495,12 +495,12 @@ class ProjectTest(unittest.TestCase):
         self.assertIn("复发问题在当前授权内直接根治，需跨边界重构或产品/排期取舍时升 B 类确认", contracts["plan-and-orchestrate"]["deliverable"])
         self.assertNotIn("高频复发/范式取舍先经用户确认", contracts["plan-and-orchestrate"]["deliverable"])
         self.assertIn("只读核对实际 Schema", contracts["plan-and-orchestrate"]["quality_bar"])
-        self.assertIn("锁定架构不变量、外部契约与退场目标，架构降级或退场取消须获用户确认", contracts["plan-and-orchestrate"]["simplicity_rule"])
+        self.assertIn("锁定架构不变量、绑定硬门禁（merge-base/CI 与审定复杂度预算）、外部契约与退场目标，架构降级、退场取消或放宽硬门禁须获用户确认", contracts["plan-and-orchestrate"]["simplicity_rule"])
         self.assertNotIn("冻结审定蓝图与预算", contracts["plan-and-orchestrate"]["simplicity_rule"])
         self.assertIn("双锚点重读", contracts["architecture-re-review"]["deliverable"])
-        self.assertIn("Anchor 0 架构不变量与退场目标", contracts["architecture-re-review"]["deliverable"])
-        self.assertIn("拒绝未经授权的架构降级或退场取消", contracts["architecture-re-review"]["simplicity_rule"])
-        self.assertIn("过度设计与冗余过渡适配层", contracts["architecture-re-review"]["simplicity_rule"])
+        self.assertIn("Anchor 0 架构不变量、绑定硬门禁与退场目标", contracts["architecture-re-review"]["deliverable"])
+        self.assertIn("拒绝未经授权的架构降级、退场取消或放宽绑定硬门禁（含 merge-base 与审定复杂度预算）", contracts["architecture-re-review"]["simplicity_rule"])
+        self.assertIn("超绑定预算、过度设计与冗余过渡适配层", contracts["architecture-re-review"]["simplicity_rule"])
         self.assertNotIn("预算放宽", contracts["architecture-re-review"]["simplicity_rule"])
         self.assertNotIn("代码/过渡适配层超预算", contracts["architecture-re-review"]["simplicity_rule"])
         self.assertIn("搬列合表", contracts["architecture-re-review"]["simplicity_rule"])

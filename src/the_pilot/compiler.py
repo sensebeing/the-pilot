@@ -209,7 +209,7 @@ def render_orchestration_section(profile: dict[str, Any]) -> str:
 
 1. **职责分离**：
    - **Tier-1 主会话（无 Task/Dispatch ID）**：{tier1_clause}{HARNESS_ORCHESTRATION_SENTENCE}。
-   - **Tier-2 子会话（有 Task/Dispatch ID）**：除极简改动，实施交 worker。独立分支完成修改、定向测试与秒级本地静态门禁报 `worker_done`，待主会话零基复审；通过后由 worker 执行模型级 `guard review`、仓库原子合入流程及长构建/部署/探测等待，再 `worker_done` 唤醒；禁嵌套派工。
+   - **Tier-2 子会话（有 Task/Dispatch ID）**：实施交 worker：独立分支完成修改、定向测试与秒级本地静态门禁报 `worker_done`，待主会话零基复审；通过后由 worker 执行模型级 `guard review`、仓库原子合入流程及长构建/部署/探测等待再 `worker_done` 唤醒；禁嵌套派工。
 2. **Orca 编排（执行器优先级：{priority}）**：禁 `invoke_subagent`/裸终端。先 `orca status --json` 再 `orca orchestration run-create --objective "<目标>" --json`。{executor}。按复杂度自主选档：复杂架构与并发状态机用默认主力档，探针/文档/观测/机械补测切已配快模型档（未配沿用默认档）或脚本。Spec 含目标/契约/文件/边界/验收、Anchor 0、最简模型，实施/整改 Spec 附 3–5 条并发/幂等/失败/边界必过反例（Pre-Mortem，写进回归单测才算完工），载明「未经主会话 Review 不得合入或推送 `main`」。
 3. **工作区层级与并行**：
    - 同工作区 `worker-start --spec "<任务契约>" --worktree current {primary} --json`（{secondary_hint}或 `task-create` 带 `--task <task_id>`）。
@@ -518,7 +518,7 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
     )
     return f"""## 个人研发状态机与 Turn Pilot 规范（Agent 单一语义 Owner 三步判断模型）
 
-仅**主会话**生效。真源 `profile.json`（`,mode status|gate|confirm|off`，`gate` 上限 {max_turns} 轮），裁决意图、场景与 `gate`：
+仅**主会话**生效。真源 `profile.json`（`,mode status|gate|confirm|off`，`gate` 上限 {max_turns} 轮）：
 
 1. **任务性质二分类**：
    - **前置铁律**：读产品/业务目标与架构规则真源、近 7~14 天修复史与拓扑，定唯一 owner 根治，禁叠黑白名单/重试/补丁；复发（≥2 次）或旧范式失效，当前模块与授权内直接根治按 A 类收敛，需跨边界重构或产品取舍升 B 类。
@@ -527,7 +527,7 @@ def render_pilot_section(profile: dict[str, Any], scene_count: int) -> str:
    - **简化边界**：历史合同不豁免最简架构，明示不变量按 A/B 推进。
 2. **场景（`scenes/*.md`）**：{routing}
 3. **输出**：列 `- **,1（主推）**：<主推>`，可选 `,2`/`,3`。
-   - 末行 JSON：`<!-- pilot: {{"scene":"<场景>","gate":"auto|pause","1":"<主推>","2":"<备选>"}} -->`（无备选省 "2"；`gate=auto` 限 A/已确认 B）。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾；暂停按 `,1`/`,2` 触发。
+   - 末行 JSON：`<!-- pilot: {{"scene":"<场景>","gate":"auto|pause","1":"<主推>","2":"<备选>"}} -->`（无备选省 "2"；`gate=auto` 限 A/已确认 B）。异步提问未答、纯问答或结案回合均须以唯一 `<!-- pilot: {{"scene": "NONE"}} -->` 结尾；暂停按 `,1`/`,2`。
    - `,rr [聚焦]` 单波复审；`,loop [1-5] [目标]`（默认 3）多波收敛，附 `"loop": "next"|"done"`（等唤醒 `scene=NONE` 留状态；清零/末波 `"done"`；余波 `"next"`）。
 
 {closing}"""

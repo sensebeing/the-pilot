@@ -48,7 +48,8 @@ prefixed parent columns and a secondary status column or trimming only
 peripheral tables leaves the core complexity intact. Plan review stays in the Coordinator session: it first challenges the problem
 premise and deletable existing or copied legacy paradigms, then falsifies
 proposed entities, state machines, adapters, and configuration before locking
-architectural invariants, external contracts, and retirement targets. Recurring
+architectural invariants, binding hard gates (merge-base/CI metrics and
+reviewed complexity budgets), external contracts, and retirement targets. Recurring
 issues or obsolete paradigms that can be root-fixed within the current module
 and authorization scope converge directly as Class A; escalate to Class B via
 the host question tool when root-fixing requires crossing authorization
@@ -59,15 +60,17 @@ stopgap and paradigm root-fix.
 installation. Delivery and closeout use the configured strategy and follow the
 active repository's guidance, runbooks, ledgers and authorized skills. Workers may adapt
 file organization and must preserve the reviewed model. Approval locks the
-architectural invariants, external contracts, and retirement targets: while
-preserving those invariants, the Coordinator autonomously decides engineering
-adjustments during implementation and review (such as fixing review blockers,
-handling code-level constraints, and fine-tuning file layout or volume). The
-Coordinator reserves the host's interactive question tool (`ask_question` on
-Antigravity; `request_user_input` / `request_user_input_async` on Codex CLI)
-for product trade-offs, architectural invariant degradation (adding tables,
-state machines, or dual tracks, or cancelling planned retirements), or
-external/security/release boundary changes.
+architectural invariants, binding hard gates (merge-base/CI metrics and
+reviewed complexity budgets), external contracts, and retirement targets: while
+preserving those invariants and binding gates, the Coordinator autonomously
+decides engineering adjustments during implementation and review (such as
+fixing review blockers, handling code-level constraints, and fine-tuning
+non-gating file layout or code volume). The Coordinator reserves the host's
+interactive question tool (`ask_question` on Antigravity; `request_user_input`
+/ `request_user_input_async` on Codex CLI) for product trade-offs,
+architectural invariant degradation (adding tables, state machines, or dual
+tracks, or cancelling planned retirements), relaxing binding hard gates or
+reviewed complexity budgets, or external/security/release boundary changes.
 The Coordinator uses `ask`/`reply` to resolve architecture disagreements without
 accepting dual tracks, sidecar tables or state machines, or Python wrappers and
 formatting as substitutes for structural convergence. Tests tied to obsolete
@@ -133,15 +136,17 @@ inventory the current schema, state machines, subpackage responsibilities,
 triggers, and read/write paths; then check each against the business goal from
 first principles. Both Coordinator review and independent review (prioritized
 by `review_agents`) audit paradigm fit and deletable complexity before local
-details. Compare the implementation against Anchor 0 architectural invariants,
-retirement targets, and the `main` baseline to catch unauthorized
-architectural degradation or cancelled retirements.
+details. Compare the implementation against Anchor 0 architectural invariants, binding
+hard gates (merge-base/CI metrics and reviewed complexity budgets), retirement
+targets, and the `main` baseline to catch unauthorized architectural
+degradation, cancelled retirements, or relaxation of binding gates.
 Reject table-count reductions that widen parent tables or add secondary status
 columns while AST statements, state enums, control loops, and lanes fail to
-shrink, as well as over-engineering, redundant transitional adapters, adapters
-larger than the core substrate wrapped, consumer-side duplicated legacy
-protocol shims or projections, and uncontracted speculative columns, enums, or
-state machines. Send structural gaps back for rework before delivery.
+shrink, as well as exceeding binding budgets, over-engineering, redundant
+transitional adapters, adapters larger than the core substrate wrapped,
+consumer-side duplicated legacy protocol shims or projections, and uncontracted
+speculative columns, enums, or state machines. Send structural gaps back for
+rework before delivery.
 
 Before merging or rolling out migrations that backfill data, tighten
 constraints, or drop tables or columns, run a read-only check for orphan rows,
