@@ -45,7 +45,7 @@ simplification or repair removes redundant tables, split state machines, and
 cross-table side effects at their source. Moving a child table wholesale into
 prefixed parent columns and a secondary status column or trimming only
 peripheral tables leaves the core complexity intact. Plan review stays in the Coordinator session: it first challenges the problem
-premise and deletable legacy paradigms (escalating stopgap-vs-paradigm
+premise and deletable existing or copied legacy paradigms (escalating stopgap-vs-paradigm
 trade-offs via the host question tool), then falsifies proposed entities, state
 machines, adapters, and configuration before freezing the blueprint and volume
 budget. When stopgap-vs-paradigm trade-offs, obsolete paradigms, or artificial
@@ -143,11 +143,13 @@ environment. Record the unverified scope when that environment is inaccessible.
 
 In `closeout-and-sync`, once documentation/ledger sync, authorized closeout
 receipts, and worker/worktree cleanup are clear, the final summary report
-appends a 1–2 sentence first-principles closure verdict: emit `scene=NONE` when
-the core contradiction and paradigm have empirically converged, or explicitly
-list remaining paradigm debt and offer a root-fix `plan-and-orchestrate`
-(`gate=pause`) option when the turn only completed a stopgap or single-layer
-fix.
+appends a 1–2 sentence first-principles closure verdict that cannot be satisfied
+by claiming this turn added no patch—it must step outside the current diff and
+ask whether upstream or downstream subsystems show repeated fixes in the last
+30 days, overloaded semantics, or legacy mechanisms ready for whole-block
+retirement. Emit `scene=NONE` only when no such debt remains and the paradigm
+has converged; otherwise explicitly list remaining paradigm debt and offer a
+root-fix `plan-and-orchestrate` (`gate=pause`) option.
 
 ### Automatic updates
 

@@ -1373,12 +1373,12 @@ class CompilerTest(unittest.TestCase):
             "第一性原理前置门",
             "目标/非目标与架构真源",
             "半年后模型能稳定处理则删",
-            "先质疑前提与可删存量旧范式",
+            "先质疑前提与可删存量或照搬旧范式",
             "反向证伪尝试删减新增实体/状态机/适配层/配置",
             "无实测依据的次级优化",
             "核对目标/非目标与复发史",
             "审视需求形态与旧范式",
-            "先质疑前提与可删存量旧范式，再反向证伪并尝试删减新增复杂度",
+            "先质疑前提与可删存量或照搬旧范式，再反向证伪并尝试删减新增复杂度",
             "直接编排子工作区实施",
             "≤25 生产文件/Wave",
             "Pattern-Wide Sweep",
@@ -1386,11 +1386,11 @@ class CompilerTest(unittest.TestCase):
         ):
             self.assertIn(phrase, plan)
         self.assertLess(
-            plan.index("先质疑前提与可删存量旧范式"),
+            plan.index("先质疑前提与可删存量或照搬旧范式"),
             plan.index("反向证伪尝试删减新增实体/状态机/适配层/配置"),
         )
         self.assertIn("第一性原理", str(plan_meta["fallback_prompt"]))
-        self.assertIn("可删存量旧范式", str(plan_meta["fallback_prompt"]))
+        self.assertIn("可删存量或照搬旧范式", str(plan_meta["fallback_prompt"]))
         self.assertIn("确保达到设计目标、最简架构设计要求、工程质量要求", str(plan_meta["fallback_prompt"]))
 
         for phrase in (
@@ -1449,6 +1449,7 @@ class CompilerTest(unittest.TestCase):
         self.assertIn("`worker_done` 唤醒直派 worker 落地并 `scene=NONE` 挂起待返回", delivery)
         self.assertIn("交付完成且无在途 worker 等待时", delivery)
         self.assertIn("（且无在途 worker 待唤醒）", closeout)
+        self.assertIn("可删存量或照搬旧范式", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
         self.assertIn("≤25 个生产文件/Wave", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
         self.assertIn("Pattern-Wide Sweep", PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"]["deliverable"])
         self.assertIn("同回合直发并 scene=NONE 挂起", PIPELINE_STAGE_CONTRACTS["architecture-re-review"]["quality_bar"])
@@ -1460,13 +1461,38 @@ class CompilerTest(unittest.TestCase):
 
         for phrase in (
             "第一性原理收口判读",
+            "禁以「本轮未引入补丁」替代",
+            "跳出本轮改动",
+            "反复修补",
+            "语义过载",
+            "可整块退役旧机制",
+            '<!-- pilot: {"scene": "NONE"} -->',
+            "`,loop`",
+            '"loop":"next"',
+            '"scene":"NONE","loop":"done"',
             "明确范式债务",
             "`plan-and-orchestrate`（`gate=pause`）",
         ):
             self.assertIn(phrase, closeout)
         self.assertIn("第一性原理收口判读", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["deliverable"])
-        self.assertIn("明确范式债务", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
-        self.assertIn("plan-and-orchestrate（gate=pause）", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
+        for phrase in (
+            "禁以「本轮未引入补丁」替代",
+            "跳出本轮改动",
+            "反复修补",
+            "语义过载",
+            "可整块退役旧机制",
+            "明确范式债务",
+            "plan-and-orchestrate（gate=pause）",
+        ):
+            self.assertIn(phrase, PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["quality_bar"])
+        self.assertIn("反证式收口判读", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["simplicity_rule"])
+        self.assertIn("「本轮未引入补丁」", PIPELINE_STAGE_CONTRACTS["closeout-and-sync"]["simplicity_rule"])
+        for contract in (
+            PIPELINE_STAGE_CONTRACTS["plan-and-orchestrate"],
+            PIPELINE_STAGE_CONTRACTS["closeout-and-sync"],
+        ):
+            for field_value in contract.values():
+                self.assertNotIn("dealer", field_value.lower())
 
         self.assertLessEqual(len(bundle.gemini_block.encode("utf-8")), 17_900)
         both_profile = resolve_user_profile(
